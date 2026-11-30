@@ -21,10 +21,16 @@
 }
 @source "./plugin.jsx";
 
-/* The dashboard's default log dock is too short for both a chart and thread rows.
-   Scope the preferred height to this tab. The host splitter's inline height wins. */
-.dash-dock:has(.thread-viewer-panel) {
+/* Reserve a channel header and row, including the dashboard's card padding.
+   The automatic dock yields when filters wrap and keeps enough height to
+   scroll its own content. An inline height belongs to the host splitter. */
+.dash-content:has(~ .dash-dock:not([style*="height:"]) .thread-viewer-panel) {
+  min-block-size: 7rem;
+}
+.dash-dock:not([style*="height:"]):has(.thread-viewer-panel) {
+  flex: 0 1 auto;
   height: clamp(min(18rem, 65%), 52%, 28rem);
+  min-height: 9rem;
 }
 .thread-viewer-panel {
   container: thread-viewer / size;

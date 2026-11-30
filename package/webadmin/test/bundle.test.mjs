@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { IDBFactory } from 'fake-indexeddb';
 import { asList } from './wire-fixture.mjs';
 
 // Run the actual served bundle, substituting only the public host boundary.
@@ -12,7 +13,7 @@ const script = compiled.replace(/import \{ platform \} from "@oie\/web-shell";/,
     + 'fetchSnapshot, startMonitoring, stopMonitoring, resetSession, filteredThreads, HeapMemory, HeapTrend, '
     + 'syncSamplingSettings, setSamplingSetting, SamplingField, register };';
 
-function fixture(widths = null, preferences = new Map(), clock = Date) {
+function fixture(widths = null, preferences = new Map(), clock = Date, indexedDB) {
     const toasts = [], dialogs = [];
     const state = new Map([['user', { id: 1 }]]);
     const subscriptions = new Map();
@@ -49,8 +50,8 @@ function fixture(widths = null, preferences = new Map(), clock = Date) {
         key: index => [...preferences.keys()][index] ?? null,
         removeItem: key => preferences.delete(key)
     };
-    const context = vm.createContext({ platform, navigator, localStorage,
-        document: { getElementById: () => ({}) }, Date: clock,
+    const document = { getElementById: () => ({}), cookie: 'oie-login=' + 'a'.repeat(32) };
+    const context = vm.createContext({ platform, navigator, localStorage, document, indexedDB, Date: clock,
         setTimeout: (callback, delay) => {
             timers.set(++nextTimer, { callback, delay });
             return nextTimer;
@@ -63,7 +64,7 @@ function fixture(widths = null, preferences = new Map(), clock = Date) {
         subscriptions.get('user')?.(user);
     };
     return { ...context.subject, dialogs, toasts, navigator, api: platform.api,
-        platform, timers, setUser, localStorage };
+        platform, timers, setUser, localStorage, document };
 }
 
 const raw = (name = 'Original', channelId = 'channel-1') => ({ timestamp: 1234,
@@ -620,6 +621,185 @@ test('unresolved engine ID cannot leak settings across sessions or overwrite sav
     assert.equal(blocked.store.sampling.historyMinutes, 11);
 });
 
+function waitForSamplingSave(viewer) {
+    if (!Object.values(viewer.store.samplingSaveState).includes('saving')) return;
+    return new Promise(resolve => {
+        const changed = () => {
+            if (Object.values(viewer.store.samplingSaveState).includes('saving')) return;
+            viewer.store.listeners.delete(changed);
+            resolve();
+        };
+        viewer.store.listeners.add(changed);
+    });
+}
+
+test('storage overflow survives reload and preserves the newer edit across both storage areas', async () => {
+    const preferences = new Map();
+    const db = new IDBFactory();
+    const open = () => fixture(null, preferences, Date, db);
+    const full = open();
+    const delayed = open();
+    await full.syncSamplingSettings();
+    full.setSamplingSetting('intervalSeconds', 19);
+    let identify;
+    delayed.api.server.id = () => new Promise(resolve => { identify = resolve; });
+    const pending = delayed.syncSamplingSettings();
+    await Promise.resolve();
+    delayed.setSamplingSetting('intervalSeconds', 21);
+    const writable = full.localStorage.setItem;
+    full.localStorage.setItem = () => { throw new Error('Quota exceeded'); };
+    full.setSamplingSetting('intervalSeconds', 31);
+    await waitForSamplingSave(full);
+    assert.deepEqual(Object.keys(full.store.samplingSaveState), []);
+
+    identify('engine-a');
+    await pending;
+    assert.equal(delayed.store.sampling.intervalSeconds, 31);
+    const restored = open();
+    await restored.syncSamplingSettings();
+    assert.equal(restored.store.sampling.intervalSeconds, 31);
+    full.localStorage.setItem = writable;
+    full.setSamplingSetting('intervalSeconds', 37);
+    const afterSpaceFreed = open();
+    await afterSpaceFreed.syncSamplingSettings();
+    assert.equal(afterSpaceFreed.store.sampling.intervalSeconds, 37);
+});
+
+test('a staged edit in IndexedDB survives both a full localStorage area and an interrupted lookup', async () => {
+    const db = new IDBFactory();
+    const preferences = new Map();
+    const open = () => fixture(null, preferences, Date, db);
+    const first = open();
+    first.api.server.id = () => new Promise(() => {});
+    first.localStorage.setItem = () => { throw new Error('Quota exceeded'); };
+    first.setSamplingSetting('historyMinutes', 21);
+    await waitForSamplingSave(first);
+    const second = open();
+    second.localStorage.setItem = first.localStorage.setItem;
+    let identify;
+    second.api.server.id = () => new Promise(resolve => { identify = resolve; });
+    const restored = new Promise(resolve => {
+        const changed = () => {
+            if (second.store.sampling.historyMinutes !== 21) return;
+            second.store.listeners.delete(changed);
+            resolve();
+        };
+        second.store.listeners.add(changed);
+    });
+    const lookup = second.syncSamplingSettings();
+    await restored;
+    assert.equal(second.store.samplingKey, null);
+    identify('engine-a');
+    await lookup;
+    await waitForSamplingSave(second);
+    assert.equal(second.store.sampling.historyMinutes, 21);
+    const nextLogin = open();
+    nextLogin.document.cookie = 'oie-login=' + 'd'.repeat(32);
+    await nextLogin.syncSamplingSettings();
+    assert.equal(nextLogin.store.sampling.historyMinutes, 21);
+});
+
+test('unavailable browser storage reports the unsaved preference and retries the original edit', async () => {
+    const preferences = new Map();
+    const f = fixture(null, preferences);
+    await f.syncSamplingSettings();
+    const writable = f.localStorage.setItem;
+    f.localStorage.setItem = () => { throw new Error('Storage disabled'); };
+    f.setSamplingSetting('intervalSeconds', 29);
+    await waitForSamplingSave(f);
+    assert.equal(f.store.sampling.intervalSeconds, 29);
+    const retry = collect(f.ThreadViewerTab(), n => n.type === 'button' && n.children.includes('Retry save'))[0];
+    assert.ok(retry);
+    const newer = fixture(null, preferences);
+    await newer.syncSamplingSettings();
+    newer.setSamplingSetting('intervalSeconds', 33);
+    f.localStorage.setItem = writable;
+    retry.props.onClick();
+    assert.equal(f.store.sampling.intervalSeconds, 33);
+    assert.deepEqual(Object.keys(f.store.samplingSaveState), []);
+});
+
+test('a closed tab recovers each staged edit only for its original login, account and Web Admin mount', async () => {
+    const preferences = new Map();
+    const first = fixture(null, preferences);
+    first.api.server.id = () => new Promise(() => {});
+    first.setSamplingSetting('intervalSeconds', 37);
+    first.setSamplingSetting('historyMinutes', 13);
+
+    const otherLogin = fixture(null, preferences);
+    otherLogin.document.cookie = 'oie-login=' + 'b'.repeat(32);
+    const otherAccount = fixture(null, preferences);
+    otherAccount.setUser({ id: 2 });
+    const otherMount = fixture(null, preferences);
+    otherMount.document.querySelector = () => ({ content: '/another-war' });
+    for (const other of [otherLogin, otherAccount, otherMount]) {
+        await other.syncSamplingSettings();
+        assert.equal(other.store.sampling.intervalSeconds, 5);
+        assert.equal(other.store.sampling.historyMinutes, 5);
+    }
+
+    const recovered = fixture(null, preferences);
+    const resolving = recovered.syncSamplingSettings();
+    assert.equal(recovered.store.sampling.intervalSeconds, 37);
+    assert.equal(recovered.store.sampling.historyMinutes, 13);
+    await resolving;
+    assert.ok(![...preferences.keys()].some(key => key.startsWith('thread-viewer.sampling-pending:')));
+    const afterLogin = fixture(null, preferences);
+    afterLogin.document.cookie = otherLogin.document.cookie;
+    await afterLogin.syncSamplingSettings();
+    assert.equal(afterLogin.store.sampling.intervalSeconds, 37);
+    assert.equal(afterLogin.store.sampling.historyMinutes, 13);
+});
+
+test('a stale login cannot stage a draft or finish an earlier engine lookup after the login changes', async () => {
+    const preferences = new Map();
+    const f = fixture(null, preferences);
+    let identify;
+    f.api.server.id = () => new Promise(resolve => { identify = resolve; });
+    const resolving = f.syncSamplingSettings();
+    await Promise.resolve();
+    f.setSamplingSetting('intervalSeconds', 17);
+    f.document.cookie = 'oie-login=' + 'c'.repeat(32);
+    f.setSamplingSetting('intervalSeconds', 23);
+    identify('engine-a');
+    await resolving;
+    assert.equal(f.store.samplingKey, null);
+    assert.ok(![...preferences.values()].includes('23'));
+    const other = fixture(null, preferences);
+    other.document.cookie = f.document.cookie;
+    await other.syncSamplingSettings();
+    assert.equal(other.store.sampling.intervalSeconds, 5);
+});
+
+test('unmount commits a valid focused draft once and discards invalid or signed-out drafts', async () => {
+    const preferences = new Map();
+    const f = fixture(null, preferences);
+    f.register(f.platform);
+    await f.syncSamplingSettings();
+    let unmount;
+    f.platform.React.useEffect = effect => { unmount = effect(); };
+    const edit = value => {
+        const field = f.SamplingField({ name: 'intervalSeconds', value: 5 });
+        const input = collect(field, n => n.type === 'input')[0];
+        input.props.onChange({ currentTarget: { value: String(value), valueAsNumber: value,
+            validity: { valid: value >= 1 && value <= 60 } } });
+    };
+    edit(27);
+    unmount();
+    assert.equal(f.store.sampling.intervalSeconds, 27);
+    const version = preferences.get('thread-viewer.sampling-edit-clock');
+    unmount();
+    assert.equal(preferences.get('thread-viewer.sampling-edit-clock'), version);
+    edit(61);
+    unmount();
+    assert.equal(f.store.sampling.intervalSeconds, 27);
+    edit(19);
+    f.setUser({ id: 2 });
+    unmount();
+    await f.syncSamplingSettings();
+    assert.equal(f.store.sampling.intervalSeconds, 5);
+});
+
 test('numeric sampling input applies valid whole seconds and reschedules without overlapping a capture', async () => {
     const f = fixture();
     await f.syncSamplingSettings();
@@ -634,6 +814,8 @@ test('numeric sampling input applies valid whole seconds and reschedules without
         if (!(slot in states)) states[slot] = initial;
         return [states[slot], next => { states[slot] = next; }];
     };
+    const pending = { current: null };
+    f.platform.React.useRef = () => pending;
     const render = (value = f.store.sampling.intervalSeconds) => {
         hook = 0;
         const field = f.SamplingField({ name: 'intervalSeconds', label: 'Sample every', unit: 's', value });
@@ -646,7 +828,7 @@ test('numeric sampling input applies valid whole seconds and reschedules without
     input.props.onChange({ currentTarget: { value: '0', validity: { valid: false } } });
     render().props.onBlur({ currentTarget: { validity: { valid: false }, valueAsNumber: 0 } });
     assert.equal(f.store.sampling.intervalSeconds, 5);
-    render().props.onChange({ currentTarget: { value: '15', validity: { valid: true } } });
+    render().props.onChange({ currentTarget: { value: '15', valueAsNumber: 15, validity: { valid: true } } });
     const afterSettingsLoad = render(20);
     assert.equal(afterSettingsLoad.props.value, '15');
     afterSettingsLoad.props.onKeyDown({ key: 'Enter', currentTarget: { validity: { valid: true }, valueAsNumber: 15 } });

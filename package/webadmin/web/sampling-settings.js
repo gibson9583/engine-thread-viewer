@@ -41,7 +41,25 @@ export function samplingEdit(value) {
     return { version: String(lastEdit).padStart(16, '0') + '-' + value, value };
 }
 
-export function samplingValue(key, name, edit) {
+// Web Admin rotates this public generation on each login. A pending edit can
+// survive a reload without assigning it to an unverified engine.
+export function pendingSamplingKey(userId) {
+    try {
+        const login = document.cookie?.match(/(?:^|;\s*)oie-login=([0-9a-f]{32})(?:;|$)/)?.[1];
+        const base = document.querySelector?.('meta[name="oie-webadmin-app-base"]')?.content || '';
+        return login && userId ? 'thread-viewer.sampling-pending:' + JSON.stringify([base, userId, login]) : null;
+    } catch {
+        return null;
+    }
+}
+
+export function latestRecord(...records) {
+    return records.reduce((latest, record) =>
+        record && (!latest || record.version > latest.version) ? record : latest, null);
+}
+
+export function localSamplingRecord(key, name, edit, clearThrough) {
+    if (!key) return null;
     const field = SAMPLING_FIELDS[name];
     const fieldKey = key + ':' + name;
     const prefix = fieldKey + ':';
@@ -65,18 +83,74 @@ export function samplingValue(key, name, edit) {
             records.push(record);
         }
         for (const record of records) {
-            if (record < prefix + newest.version) localStorage.removeItem(record);
+            if (record < prefix + newest.version || (clearThrough && record <= prefix + clearThrough)) {
+                localStorage.removeItem(record);
+            }
         }
     } catch {
         // Browser storage can be unavailable. A session edit still applies.
     }
-    if (edit && (!newest || edit.version > newest.version)) return edit.value;
-    if (newest) return newest.value;
+    if (newest) return newest;
     const legacy = readSavedValue(fieldKey) ?? readSavedValue(key)?.[name];
-    return isSamplingValue(field, legacy) ? legacy : field.defaultValue;
+    return isSamplingValue(field, legacy) ? { version: '', value: legacy } : null;
 }
 
-export function loadSamplingSettings(key, pending) {
-    return Object.fromEntries(Object.keys(SAMPLING_FIELDS).map(name =>
-        [name, samplingValue(key, name, pending[name])]));
+// A full localStorage area cannot allocate a new version key. IndexedDB has
+// its own quota and serializes read/compare/write transactions across tabs.
+let database;
+
+function openSamplingDatabase() {
+    if (!database) {
+        database = new Promise((resolve, reject) => {
+            const request = indexedDB.open('thread-viewer-sampling', 1);
+            request.onupgradeneeded = () => request.result.createObjectStore('fields');
+            request.onerror = () => reject(request.error);
+            request.onsuccess = () => {
+                const db = request.result;
+                db.onclose = () => { database = null; };
+                db.onversionchange = () => { db.close(); database = null; };
+                resolve(db);
+            };
+        }).catch(() => { database = null; return null; });
+    }
+    return database;
+}
+
+export async function overflowSamplingRecord(key, name, edit, clearThrough) {
+    if (!key) return null;
+    const db = await openSamplingDatabase();
+    if (!db) return null;
+    try {
+        return await new Promise((resolve, reject) => {
+            const tx = db.transaction('fields', edit || clearThrough ? 'readwrite' : 'readonly');
+            const fields = tx.objectStore('fields');
+            const fieldKey = [key, name];
+            const read = fields.get(fieldKey);
+            let record;
+            read.onsuccess = () => {
+                const saved = read.result;
+                if (saved && /^\d{16}-\d+$/.test(saved.version) && isSamplingValue(SAMPLING_FIELDS[name], saved.value)) {
+                    record = saved;
+                }
+                if (edit && (!record || edit.version > record.version)) {
+                    fields.put(edit, fieldKey);
+                    record = edit;
+                } else if (clearThrough && record && record.version <= clearThrough) {
+                    fields.delete(fieldKey);
+                    record = null;
+                }
+            };
+            tx.oncomplete = () => resolve(record || null);
+            tx.onabort = () => reject(tx.error);
+        });
+    } catch {
+        return null;
+    }
+}
+
+export function clearPendingSampling(key, name, version) {
+    if (!key) return;
+    // Another tab may already have staged its next edit in either store.
+    localSamplingRecord(key, name, null, version);
+    void overflowSamplingRecord(key, name, null, version);
 }

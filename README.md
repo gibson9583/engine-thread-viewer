@@ -153,7 +153,9 @@ shows changes across recent captures, including drops after garbage collection.
 In Web Admin, **Sample every** sets the delay after each capture finishes (1–60 seconds,
 default 5). **Chart window** sets how much recent heap history to show (1–30 minutes,
 default 5). Edit a value and press Enter or leave the field to apply it. Web Admin remembers
-these controls in the same browser for each signed-in account and engine.
+these controls in the same browser for each signed-in account and engine. Switching dashboard
+tabs also applies a valid edit. If browser storage is unavailable, the current tab keeps the
+change and offers **Retry save**.
 **Allocation rate (MB/s)** shows how quickly each thread allocated objects between two successful
 captures, using 1,000,000 bytes per MB. Sort by this column to find allocation-heavy threads.
 Allocated objects can outlive the allocating thread and be shared across workers, so use the heap
