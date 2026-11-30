@@ -12,7 +12,7 @@ const script = compiled.replace(/import \{ platform \} from "@oie\/web-shell";/,
     + 'fetchSnapshot, startMonitoring, stopMonitoring, resetSession, filteredThreads, HeapMemory, HeapTrend, '
     + 'syncSamplingSettings, setSamplingSetting, SamplingField, register };';
 
-function fixture(widths = null, preferences = new Map()) {
+function fixture(widths = null, preferences = new Map(), clock = Date) {
     const toasts = [], dialogs = [];
     const state = new Map([['user', { id: 1 }]]);
     const subscriptions = new Map();
@@ -44,10 +44,13 @@ function fixture(widths = null, preferences = new Map()) {
     let nextTimer = 0;
     const localStorage = {
         getItem: key => key === 'thread-viewer.column-widths' ? widths : preferences.get(key) ?? null,
-        setItem: (key, value) => preferences.set(key, value)
+        setItem: (key, value) => preferences.set(key, value),
+        get length() { return preferences.size; },
+        key: index => [...preferences.keys()][index] ?? null,
+        removeItem: key => preferences.delete(key)
     };
     const context = vm.createContext({ platform, navigator, localStorage,
-        document: { getElementById: () => ({}) }, Date,
+        document: { getElementById: () => ({}) }, Date: clock,
         setTimeout: (callback, delay) => {
             timers.set(++nextTimer, { callback, delay });
             return nextTimer;
@@ -383,6 +386,40 @@ test('stopped rates remain visible and earlier requests cannot mutate a new or r
     assert.equal(f.store.timer, null);
 });
 
+test('an interrupted restart retains the chart until the first successful replacement capture', async () => {
+    const f = fixture();
+    f.api.post = async () => true;
+    f.store.monitoring = true;
+    f.api.get = async () => wireSample(1000, 10 * MB);
+    await f.fetchSnapshot();
+    f.api.get = async () => wireSample(2000, 20 * MB);
+    await f.fetchSnapshot();
+    f.stopMonitoring();
+    const history = f.store.heapHistory;
+    const snapshot = f.store.snapshot;
+    assert.equal(history.length, 2);
+
+    f.api.get = async () => { throw new Error('Engine temporarily unavailable'); };
+    await f.startMonitoring();
+    await new Promise(setImmediate);
+    assert.match(f.store.error, /temporarily unavailable/);
+    assert.equal(f.store.heapHistory, history);
+    let deliver;
+    f.api.get = () => new Promise(resolve => { deliver = resolve; });
+    const retry = f.fetchSnapshot();
+    f.stopMonitoring();
+    deliver(wireSample(3000, 30 * MB));
+    await retry;
+    assert.equal(f.store.heapHistory, history);
+    assert.equal(f.store.snapshot, snapshot);
+
+    f.api.get = async () => wireSample(4000, 40 * MB);
+    await f.startMonitoring();
+    await new Promise(setImmediate);
+    assert.deepEqual([...f.store.heapHistory].map(point => point.sampleUptimeMillis), [4000]);
+    assert.equal(f.store.snapshot.threads[0].allocatedMBPerSecond, null);
+});
+
 test('heap history always has a chart area and allocation sort keeps unavailable values last', () => {
     const f = fixture();
     const snapshot = f.normalizeSnapshot(memorySample(8000, 20 * MB));
@@ -497,6 +534,49 @@ test('independent tab edits preserve both fields and pick up older saved setting
     assert.equal(reopened.store.sampling.historyMinutes, 20);
 });
 
+test('tabs resolve pending edits by user action order on each field, even within one millisecond', async () => {
+    const preferences = new Map();
+    const clock = class extends Date { static now() { return 1700000000000; } };
+    const delayed = fixture(null, preferences, clock);
+    const ready = fixture(null, preferences, clock);
+    await ready.syncSamplingSettings();
+    let identify;
+    delayed.api.server.id = () => new Promise(resolve => { identify = resolve; });
+    const lookup = delayed.syncSamplingSettings();
+    await Promise.resolve();
+
+    delayed.setSamplingSetting('intervalSeconds', 12);
+    ready.setSamplingSetting('intervalSeconds', 30);
+    ready.setSamplingSetting('historyMinutes', 7);
+    delayed.setSamplingSetting('historyMinutes', 20);
+    assert.equal(delayed.store.sampling.intervalSeconds, 12);
+    identify('engine-a');
+    await lookup;
+    for (const viewer of [delayed, fixture(null, preferences, clock)]) {
+        await viewer.syncSamplingSettings();
+        assert.equal(viewer.store.sampling.intervalSeconds, 30);
+        assert.equal(viewer.store.sampling.historyMinutes, 20);
+    }
+    assert.equal([...preferences.keys()].filter(key => key.startsWith('thread-viewer.sampling:')).length, 2);
+});
+
+test('a newer tab edit survives an overlapping storage write from another tab', async () => {
+    const preferences = new Map();
+    const first = fixture(null, preferences);
+    const second = fixture(null, preferences);
+    await Promise.all([first.syncSamplingSettings(), second.syncSamplingSettings()]);
+    const write = first.localStorage.setItem;
+    first.localStorage.setItem = (key, value) => {
+        if (key.startsWith(first.store.samplingKey)) second.setSamplingSetting('intervalSeconds', 30);
+        write(key, value);
+    };
+    first.setSamplingSetting('intervalSeconds', 12);
+    const reload = fixture(null, preferences);
+    await reload.syncSamplingSettings();
+    assert.equal(first.store.sampling.intervalSeconds, 30);
+    assert.equal(reload.store.sampling.intervalSeconds, 30);
+});
+
 test('unresolved engine ID cannot leak settings across sessions or overwrite saved values', async () => {
     const preferences = new Map();
     const f = fixture(null, preferences);
@@ -509,7 +589,7 @@ test('unresolved engine ID cannot leak settings across sessions or overwrite sav
     f.setUser(null);
     finishIdentity('engine-a');
     await first;
-    assert.equal(preferences.size, 0);
+    assert.ok(![...preferences.keys()].some(key => key.startsWith('thread-viewer.sampling:')));
     assert.equal(f.store.sampling.intervalSeconds, 5);
 
     f.setUser({ id: 1 });
@@ -533,8 +613,10 @@ test('unresolved engine ID cannot leak settings across sessions or overwrite sav
 
     const blocked = fixture();
     blocked.localStorage.getItem = blocked.localStorage.setItem = () => { throw new Error('storage denied'); };
+    blocked.setSamplingSetting('intervalSeconds', 19);
     await blocked.syncSamplingSettings();
     blocked.setSamplingSetting('historyMinutes', 11);
+    assert.equal(blocked.store.sampling.intervalSeconds, 19);
     assert.equal(blocked.store.sampling.historyMinutes, 11);
 });
 
@@ -592,8 +674,8 @@ test('successful captures recover saved settings after an identity failure witho
         if (++requests === 1) throw new Error('Engine unavailable');
         return 'engine-a';
     };
-    await f.syncSamplingSettings();
     f.store.monitoring = true;
+    await f.syncSamplingSettings();
     f.api.get = async () => wireSample(1000, 0);
     await f.fetchSnapshot();
     await f.fetchSnapshot();
@@ -612,13 +694,75 @@ test('successful captures recover saved settings after an identity failure witho
     assert.deepEqual([...f.timers.values()].map(timer => timer.delay), [17000]);
 });
 
+function mountViewer(f) {
+    let unmount;
+    f.platform.React.useEffect = effect => { unmount = effect(); };
+    f.ThreadViewerTab();
+    return unmount;
+}
+
+test('an idle mounted viewer restores saved settings after an ID outage without polling for threads', async () => {
+    const f = fixture(null, new Map([['thread-viewer.sampling:["engine-a","1"]',
+        JSON.stringify({ intervalSeconds: 17, historyMinutes: 12 })]]));
+    let requests = 0;
+    f.api.server.id = async () => {
+        if (++requests === 1) throw new Error('Engine unavailable');
+        return 'engine-a';
+    };
+    const paths = [];
+    f.api.get = async path => { paths.push(path); return false; };
+    const unmount = mountViewer(f);
+    await f.store.samplingLookup;
+    const [id, timer] = [...f.timers][0];
+    assert.equal(timer.delay, 5000);
+    f.timers.delete(id);
+    timer.callback();
+    await f.store.samplingLookup;
+    assert.equal(f.store.sampling.intervalSeconds, 17);
+    assert.equal(f.store.sampling.historyMinutes, 12);
+    assert.equal(requests, 2);
+    assert.deepEqual(paths, ['/extensions/threadviewer/active']);
+    assert.equal(f.timers.size, 0);
+    unmount();
+});
+
+test('closing an idle viewer cancels retries and reopening it during backoff reads immediately', async () => {
+    const f = fixture();
+    let requests = 0;
+    f.api.get = async () => false;
+    f.api.server.id = async () => { requests++; throw new Error('ID unavailable'); };
+    const detach = mountViewer(f);
+    await f.store.samplingLookup;
+    assert.equal(f.timers.size, 1);
+    detach();
+    assert.equal(f.timers.size, 0);
+    let fail;
+    f.api.server.id = () => { requests++; return new Promise((_, reject) => { fail = reject; }); };
+    const detachAgain = mountViewer(f);
+    const lookup = f.store.samplingLookup;
+    await Promise.resolve();
+    assert.equal(requests, 2);
+    detachAgain();
+    fail(new Error('Still unavailable'));
+    await lookup;
+    assert.equal(f.timers.size, 0);
+    f.api.server.id = async () => 'engine-a';
+    const finalDetach = mountViewer(f);
+    await f.store.samplingLookup;
+    assert.ok(f.store.samplingKey);
+    finalDetach();
+});
+
 test('pending edits survive ID failures with monitoring stopped and retries end with the session', async () => {
     const preferences = new Map();
     const f = fixture(null, preferences);
     f.register(f.platform);
+    f.api.get = async () => false;
     f.api.server.id = async () => { throw new Error('Engine unavailable'); };
+    const unmount = mountViewer(f);
     f.setSamplingSetting('intervalSeconds', 15);
     await f.store.samplingLookup;
+    unmount();
     for (const delay of [5000, 10000, 20000, 40000, 60000, 60000]) {
         assert.equal(f.timers.size, 1);
         const [id, timer] = [...f.timers][0];
@@ -632,7 +776,9 @@ test('pending edits survive ID failures with monitoring stopped and retries end 
     f.timers.delete(id);
     timer.callback();
     await f.store.samplingLookup;
-    assert.equal(preferences.get('thread-viewer.sampling:["engine-a","1"]:intervalSeconds'), '15');
+    const reopened = fixture(null, preferences);
+    await reopened.syncSamplingSettings();
+    assert.equal(reopened.store.sampling.intervalSeconds, 15);
     assert.equal(f.timers.size, 0);
 
     f.setUser({ id: 2 });
@@ -642,5 +788,5 @@ test('pending edits survive ID failures with monitoring stopped and retries end 
     assert.deepEqual([...f.timers.values()].map(timer => timer.delay), [5000]);
     f.setUser(null);
     assert.equal(f.timers.size, 0);
-    assert.equal(preferences.size, 1);
+    assert.equal([...preferences.keys()].filter(key => key.startsWith('thread-viewer.sampling:')).length, 1);
 });

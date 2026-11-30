@@ -43,7 +43,7 @@ import { asBool, decodeSnapshot, preserveAllocationCounters, channelOptions,
     attributionLines, detailText, addAllocationRates, appendHeapSample, formatHeapBytes,
     formatAllocationRate, heapHistoryWithin } from './thread-model.js';
 import { DEFAULT_SAMPLING, SAMPLING_FIELDS, isSamplingValue, loadSamplingSettings,
-    samplingKey, saveSamplingSetting } from './sampling-settings.js';
+    samplingEdit, samplingKey, samplingValue } from './sampling-settings.js';
 
 const React = platform.React;
 const api = platform.api;
@@ -75,12 +75,14 @@ const store = {
     snapshot: null,        // last normalized snapshot — retained after Stop
     allocationBaseline: null,
     heapHistory: [],
+    heapHistoryGeneration: null,
     sampling: DEFAULT_SAMPLING,
     samplingKey: null,
     samplingLookup: null,
     samplingRetryTimer: null,
     samplingRetryDelay: INITIAL_SETTINGS_RETRY_MS,
     pendingSamplingSettings: {},
+    mountedViews: 0,
     samplingGeneration: 0,
     error: null,           // last fetch error message
     notInstalledStatus: null,
@@ -160,6 +162,16 @@ function applySamplingSettings(settings) {
     emit();
 }
 
+function needsSettingsRetry() {
+    return store.mountedViews > 0 || Object.keys(store.pendingSamplingSettings).length > 0;
+}
+
+function clearSettingsRetry() {
+    clearTimeout(store.samplingRetryTimer);
+    store.samplingRetryTimer = null;
+    store.samplingRetryDelay = INITIAL_SETTINGS_RETRY_MS;
+}
+
 function syncSamplingSettings() {
     const userId = samplingUserId();
     if (!userId || store.samplingKey || store.samplingLookup || store.samplingRetryTimer !== null) {
@@ -173,10 +185,7 @@ function syncSamplingSettings() {
             const key = samplingKey(serverId, userId);
             if (!key) return;
 
-            const settings = { ...loadSamplingSettings(key), ...store.pendingSamplingSettings };
-            for (const [name, value] of Object.entries(store.pendingSamplingSettings)) {
-                saveSamplingSetting(key, name, value);
-            }
+            const settings = loadSamplingSettings(key, store.pendingSamplingSettings);
             store.pendingSamplingSettings = {};
             store.samplingKey = key;
             applySamplingSettings(settings);
@@ -185,12 +194,11 @@ function syncSamplingSettings() {
         .finally(() => {
             if (store.samplingLookup !== lookup) return;
             store.samplingLookup = null;
-            if (store.samplingKey) return;
+            if (store.samplingKey || !(needsSettingsRetry() || store.monitoring)) return;
 
             store.samplingRetryTimer = setTimeout(() => {
                 store.samplingRetryTimer = null;
-                // Pending writes must also recover when monitoring is stopped.
-                if (Object.keys(store.pendingSamplingSettings).length) syncSamplingSettings();
+                if (needsSettingsRetry()) syncSamplingSettings();
             }, store.samplingRetryDelay);
             store.samplingRetryDelay = Math.min(store.samplingRetryDelay * 2, MAX_SETTINGS_RETRY_MS);
         });
@@ -201,14 +209,14 @@ function syncSamplingSettings() {
 function setSamplingSetting(name, value) {
     if (!isSamplingValue(SAMPLING_FIELDS[name], value)) return;
 
-    const settings = { ...store.sampling, [name]: value };
+    const edit = samplingEdit(value);
     if (store.samplingKey) {
-        saveSamplingSetting(store.samplingKey, name, value);
+        value = samplingValue(store.samplingKey, name, edit);
     } else {
-        store.pendingSamplingSettings[name] = value;
+        store.pendingSamplingSettings[name] = edit;
         syncSamplingSettings();
     }
-    applySamplingSettings(settings);
+    applySamplingSettings({ ...store.sampling, [name]: value });
 }
 
 function invalidateSampleRequests() {
@@ -228,9 +236,7 @@ function resetSession() {
     store.sampling = DEFAULT_SAMPLING;
     store.samplingKey = null;
     store.samplingLookup = null;
-    clearTimeout(store.samplingRetryTimer);
-    store.samplingRetryTimer = null;
-    store.samplingRetryDelay = INITIAL_SETTINGS_RETRY_MS;
+    clearSettingsRetry();
     store.pendingSamplingSettings = {};
     store.error = null;
     store.notInstalledStatus = null;
@@ -261,7 +267,9 @@ async function fetchSnapshot() {
         const snapshot = normalizeSnapshot(api.parseBody(preserveAllocationCounters(text)));
         if (!snapshot) throw new Error('The server returned an empty thread snapshot.');
         addAllocationRates(snapshot, store.allocationBaseline);
-        store.heapHistory = appendHeapSample(store.heapHistory, snapshot);
+        const history = store.heapHistoryGeneration === generation ? store.heapHistory : [];
+        store.heapHistory = appendHeapSample(history, snapshot);
+        store.heapHistoryGeneration = generation;
         store.allocationBaseline = snapshot;
         store.snapshot = snapshot;
         store.error = null;
@@ -293,7 +301,6 @@ async function startMonitoring() {
         await api.post(EXT + '/activate');
         if (generation !== store.samplingGeneration) return;
         store.monitoring = true;
-        store.heapHistory = [];
         store.error = null;
         store.notInstalledStatus = null;
         fetchSnapshot();
@@ -781,9 +788,14 @@ function ThreadViewerTab() {
     const [, force] = React.useReducer(x => x + 1, 0);
     React.useEffect(() => {
         store.listeners.add(force);
+        store.mountedViews++;
         syncSamplingSettings();
         syncWithServer();
-        return () => store.listeners.delete(force);
+        return () => {
+            store.listeners.delete(force);
+            store.mountedViews--;
+            if (!needsSettingsRetry()) clearSettingsRetry();
+        };
     }, []);
 
     const { monitoring, starting, snapshot, error, notInstalledStatus, filters, sort, sampling, heapHistory } = store;
@@ -964,7 +976,7 @@ export function register(platform) {
         if (nextUserId !== userId) {
             userId = nextUserId;
             resetSession();
-            if (userId && store.listeners.size) {
+            if (userId && store.mountedViews) {
                 syncSamplingSettings();
                 syncWithServer();
             }

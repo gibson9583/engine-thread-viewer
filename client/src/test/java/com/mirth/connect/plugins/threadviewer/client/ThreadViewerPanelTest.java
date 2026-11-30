@@ -30,6 +30,7 @@ import javax.swing.event.DocumentListener;
 
 import org.junit.jupiter.api.Test;
 
+import com.mirth.connect.plugins.threadviewer.client.ThreadMemoryHistory.HeapSample;
 import com.mirth.connect.plugins.threadviewer.shared.ThreadSnapshot;
 
 class ThreadViewerPanelTest {
@@ -137,6 +138,7 @@ class ThreadViewerPanelTest {
             update(panel, first);
             assertEquals("JVM heap   128.0 MiB used / 1.0 GiB max   |   256.0 MiB committed", heapLabel.getText());
             assertTrue(trend.isVisible());
+            assertTrue(trend.getAccessibleContext().getAccessibleDescription().contains("One used heap reading of 128.0 MiB"));
             assertEquals("—", ((JLabel) table.prepareRenderer(table.getCellRenderer(0, allocated), 0, allocated)).getText());
 
             var firstLater = thread(1, "channel", "Channel");
@@ -150,6 +152,8 @@ class ThreadViewerPanelTest {
             next.setHeapCommittedBytes(256 * mib);
             update(panel, next);
             assertTrue(heapLabel.getText().contains("— max"));
+            assertTrue(trend.getAccessibleContext().getAccessibleDescription().contains(
+                    "Over 2.5 seconds, used heap went from 128.0 MiB to 130.0 MiB. Range 128.0 MiB to 130.0 MiB."));
             table.getRowSorter().setSortKeys(List.of(new RowSorter.SortKey(
                     table.convertColumnIndexToModel(allocated), SortOrder.DESCENDING)));
             var header = table.getTableHeader();
@@ -170,7 +174,31 @@ class ThreadViewerPanelTest {
             update(panel, snapshot(thread(1, "channel", "Channel")));
             assertEquals("JVM heap unavailable", heapLabel.getText());
             assertFalse(trend.isVisible());
+            assertEquals("No used heap readings.", trend.getAccessibleContext().getAccessibleDescription());
             assertEquals("—", ((JLabel) table.prepareRenderer(table.getCellRenderer(0, allocated), 0, allocated)).getText());
+        });
+    }
+
+    @Test
+    void accessibleHeapTrendIncludesInteriorExtremesAndGapsWithinTheVisibleTimeSpan() throws Exception {
+        onEdt(() -> {
+            HeapTrend trend = new HeapTrend();
+            var accessible = trend.getAccessibleContext();
+            long mib = 1024L * 1024;
+            var missing = new HeapSample(1000, null, 900 * mib);
+            var first = new HeapSample(2000, 100 * mib, null);
+            var last = new HeapSample(6500, 100 * mib, null);
+            trend.setSamples(List.of(missing));
+            assertEquals("No used heap readings.", accessible.getAccessibleDescription());
+            trend.setSamples(List.of(missing, first));
+            assertTrue(accessible.getAccessibleDescription().contains("Over 1 second, used heap had one reading of 100.0 MiB."));
+            trend.setSamples(List.of(first, last));
+            assertTrue(accessible.getAccessibleDescription().contains("Over 4.5 seconds, used heap stayed at 100.0 MiB."));
+
+            trend.setSamples(List.of(first, new HeapSample(3000, 80 * mib, null),
+                    new HeapSample(4000, null, null), new HeapSample(5000, 200 * mib, null), last));
+            assertTrue(accessible.getAccessibleDescription().contains("Over 4.5 seconds, used heap went from 100.0 MiB to 100.0 MiB."
+                    + " Range 80.0 MiB to 200.0 MiB. Some readings are unavailable."));
         });
     }
 

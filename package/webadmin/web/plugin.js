@@ -23,6 +23,9 @@ var TV_CSS = `/*! tailwindcss v4.3.2 | MIT License | https://tailwindcss.com */
   .visible {
     visibility: visible;
   }
+  .static {
+    position: static;
+  }
   .sticky {
     position: sticky;
   }
@@ -578,18 +581,52 @@ function readSavedValue(key) {
     return null;
   }
 }
-function loadSamplingSettings(key) {
-  const legacy = readSavedValue(key);
-  return Object.fromEntries(Object.entries(SAMPLING_FIELDS).map(([name, field]) => {
-    const value = readSavedValue(key + ":" + name) ?? legacy?.[name];
-    return [name, isSamplingValue(field, value) ? value : field.defaultValue];
-  }));
-}
-function saveSamplingSetting(key, name, value) {
+var EDIT_CLOCK_KEY = "thread-viewer.sampling-edit-clock";
+var lastEdit = 0;
+function samplingEdit(value) {
+  const saved = readSavedValue(EDIT_CLOCK_KEY);
+  const shared = Number.isSafeInteger(saved) && saved < Number.MAX_SAFE_INTEGER ? saved : 0;
+  lastEdit = Math.max(Date.now(), lastEdit + 1, shared + 1);
   try {
-    localStorage.setItem(key + ":" + name, JSON.stringify(value));
+    localStorage.setItem(EDIT_CLOCK_KEY, String(lastEdit));
   } catch {
   }
+  return { version: String(lastEdit).padStart(16, "0") + "-" + value, value };
+}
+function samplingValue(key, name, edit) {
+  const field = SAMPLING_FIELDS[name];
+  const fieldKey = key + ":" + name;
+  const prefix = fieldKey + ":";
+  if (edit) {
+    try {
+      localStorage.setItem(prefix + edit.version, String(edit.value));
+    } catch {
+    }
+  }
+  let newest;
+  try {
+    const records = [];
+    for (let index = 0; index < localStorage.length; index++) {
+      const record = localStorage.key(index);
+      if (!record?.startsWith(prefix)) continue;
+      const version = record.slice(prefix.length);
+      const value = readSavedValue(record);
+      if (!isSamplingValue(field, value) || !/^\d{16}-\d+$/.test(version)) continue;
+      if (!newest || version > newest.version) newest = { version, value };
+      records.push(record);
+    }
+    for (const record of records) {
+      if (record < prefix + newest.version) localStorage.removeItem(record);
+    }
+  } catch {
+  }
+  if (edit && (!newest || edit.version > newest.version)) return edit.value;
+  if (newest) return newest.value;
+  const legacy = readSavedValue(fieldKey) ?? readSavedValue(key)?.[name];
+  return isSamplingValue(field, legacy) ? legacy : field.defaultValue;
+}
+function loadSamplingSettings(key, pending) {
+  return Object.fromEntries(Object.keys(SAMPLING_FIELDS).map((name) => [name, samplingValue(key, name, pending[name])]));
 }
 
 // web/thread-model.js
@@ -863,12 +900,14 @@ var store = {
   // last normalized snapshot — retained after Stop
   allocationBaseline: null,
   heapHistory: [],
+  heapHistoryGeneration: null,
   sampling: DEFAULT_SAMPLING,
   samplingKey: null,
   samplingLookup: null,
   samplingRetryTimer: null,
   samplingRetryDelay: INITIAL_SETTINGS_RETRY_MS,
   pendingSamplingSettings: {},
+  mountedViews: 0,
   samplingGeneration: 0,
   error: null,
   // last fetch error message
@@ -941,6 +980,14 @@ function applySamplingSettings(settings) {
   if (intervalChanged && store.monitoring && !store.fetching) armPoll();
   emit();
 }
+function needsSettingsRetry() {
+  return store.mountedViews > 0 || Object.keys(store.pendingSamplingSettings).length > 0;
+}
+function clearSettingsRetry() {
+  clearTimeout(store.samplingRetryTimer);
+  store.samplingRetryTimer = null;
+  store.samplingRetryDelay = INITIAL_SETTINGS_RETRY_MS;
+}
 function syncSamplingSettings() {
   const userId = samplingUserId();
   if (!userId || store.samplingKey || store.samplingLookup || store.samplingRetryTimer !== null) {
@@ -950,10 +997,7 @@ function syncSamplingSettings() {
     if (store.samplingLookup !== lookup || samplingUserId() !== userId) return;
     const key = samplingKey(serverId, userId);
     if (!key) return;
-    const settings = { ...loadSamplingSettings(key), ...store.pendingSamplingSettings };
-    for (const [name, value] of Object.entries(store.pendingSamplingSettings)) {
-      saveSamplingSetting(key, name, value);
-    }
+    const settings = loadSamplingSettings(key, store.pendingSamplingSettings);
     store.pendingSamplingSettings = {};
     store.samplingKey = key;
     applySamplingSettings(settings);
@@ -961,10 +1005,10 @@ function syncSamplingSettings() {
   }).finally(() => {
     if (store.samplingLookup !== lookup) return;
     store.samplingLookup = null;
-    if (store.samplingKey) return;
+    if (store.samplingKey || !(needsSettingsRetry() || store.monitoring)) return;
     store.samplingRetryTimer = setTimeout(() => {
       store.samplingRetryTimer = null;
-      if (Object.keys(store.pendingSamplingSettings).length) syncSamplingSettings();
+      if (needsSettingsRetry()) syncSamplingSettings();
     }, store.samplingRetryDelay);
     store.samplingRetryDelay = Math.min(store.samplingRetryDelay * 2, MAX_SETTINGS_RETRY_MS);
   });
@@ -973,14 +1017,14 @@ function syncSamplingSettings() {
 }
 function setSamplingSetting(name, value) {
   if (!isSamplingValue(SAMPLING_FIELDS[name], value)) return;
-  const settings = { ...store.sampling, [name]: value };
+  const edit = samplingEdit(value);
   if (store.samplingKey) {
-    saveSamplingSetting(store.samplingKey, name, value);
+    value = samplingValue(store.samplingKey, name, edit);
   } else {
-    store.pendingSamplingSettings[name] = value;
+    store.pendingSamplingSettings[name] = edit;
     syncSamplingSettings();
   }
-  applySamplingSettings(settings);
+  applySamplingSettings({ ...store.sampling, [name]: value });
 }
 function invalidateSampleRequests() {
   clearPoll();
@@ -998,9 +1042,7 @@ function resetSession() {
   store.sampling = DEFAULT_SAMPLING;
   store.samplingKey = null;
   store.samplingLookup = null;
-  clearTimeout(store.samplingRetryTimer);
-  store.samplingRetryTimer = null;
-  store.samplingRetryDelay = INITIAL_SETTINGS_RETRY_MS;
+  clearSettingsRetry();
   store.pendingSamplingSettings = {};
   store.error = null;
   store.notInstalledStatus = null;
@@ -1026,7 +1068,9 @@ async function fetchSnapshot() {
     const snapshot = normalizeSnapshot(api.parseBody(preserveAllocationCounters(text)));
     if (!snapshot) throw new Error("The server returned an empty thread snapshot.");
     addAllocationRates(snapshot, store.allocationBaseline);
-    store.heapHistory = appendHeapSample(store.heapHistory, snapshot);
+    const history = store.heapHistoryGeneration === generation ? store.heapHistory : [];
+    store.heapHistory = appendHeapSample(history, snapshot);
+    store.heapHistoryGeneration = generation;
     store.allocationBaseline = snapshot;
     store.snapshot = snapshot;
     store.error = null;
@@ -1057,7 +1101,6 @@ async function startMonitoring() {
     await api.post(EXT + "/activate");
     if (generation !== store.samplingGeneration) return;
     store.monitoring = true;
-    store.heapHistory = [];
     store.error = null;
     store.notInstalledStatus = null;
     fetchSnapshot();
@@ -1497,9 +1540,14 @@ function ThreadViewerTab() {
   const [, force] = React.useReducer((x) => x + 1, 0);
   React.useEffect(() => {
     store.listeners.add(force);
+    store.mountedViews++;
     syncSamplingSettings();
     syncWithServer();
-    return () => store.listeners.delete(force);
+    return () => {
+      store.listeners.delete(force);
+      store.mountedViews--;
+      if (!needsSettingsRetry()) clearSettingsRetry();
+    };
   }, []);
   const { monitoring, starting, snapshot, error, notInstalledStatus, filters, sort, sampling, heapHistory } = store;
   const visibleHeapHistory = React.useMemo(
@@ -1696,7 +1744,7 @@ function register(platform2) {
     if (nextUserId !== userId) {
       userId = nextUserId;
       resetSession();
-      if (userId && store.listeners.size) {
+      if (userId && store.mountedViews) {
         syncSamplingSettings();
         syncWithServer();
       }

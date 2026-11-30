@@ -4,28 +4,55 @@ import java.awt.Dimension;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
+import java.math.BigDecimal;
 import java.util.List;
+import java.util.LongSummaryStatistics;
+import java.util.Objects;
 
 import javax.swing.JLabel;
 
 import com.mirth.connect.plugins.threadviewer.client.ThreadMemoryHistory.HeapSample;
 
 final class HeapTrend extends JLabel {
+    private static final String SCALE = "Scale runs from zero to the largest committed or used heap shown.";
     private List<HeapSample> samples = List.of();
 
     HeapTrend() {
         setPreferredSize(new Dimension(112, 19));
         setVisible(false);
-        String description = "Used heap over the last five minutes. Scale runs from zero to the largest committed or used heap shown.";
-        setToolTipText(description);
+        setToolTipText("Used heap over the last five minutes. " + SCALE);
         getAccessibleContext().setAccessibleName("Recent used heap");
-        getAccessibleContext().setAccessibleDescription(description);
+        getAccessibleContext().setAccessibleDescription(describeSamples());
     }
 
     void setSamples(List<HeapSample> samples) {
         this.samples = samples;
+        getAccessibleContext().setAccessibleDescription(describeSamples());
         setSamplesVisible(true);
         repaint();
+    }
+
+    private String describeSamples() {
+        List<Long> used = samples.stream().map(HeapSample::usedBytes).filter(Objects::nonNull).toList();
+        if (used.isEmpty()) return "No used heap readings.";
+        long span = samples.get(samples.size() - 1).uptimeMillis() - samples.get(0).uptimeMillis();
+        if (samples.size() == 1) return "One used heap reading of " + ThreadPresentation.heapSize(used.get(0)) + ". " + SCALE;
+
+        String seconds = BigDecimal.valueOf(span, 3).stripTrailingZeros().toPlainString();
+        String duration = seconds + (span == 1000 ? " second" : " seconds");
+        LongSummaryStatistics range = used.stream().mapToLong(Long::longValue).summaryStatistics();
+        String summary = "Over " + duration + ", used heap ";
+        if (used.size() == 1) {
+            summary += "had one reading of " + ThreadPresentation.heapSize(used.get(0)) + ".";
+        } else if (range.getMin() == range.getMax()) {
+            summary += "stayed at " + ThreadPresentation.heapSize(range.getMin()) + ".";
+        } else {
+            summary += "went from " + ThreadPresentation.heapSize(used.get(0)) + " to "
+                    + ThreadPresentation.heapSize(used.get(used.size() - 1)) + ". Range "
+                    + ThreadPresentation.heapSize(range.getMin()) + " to " + ThreadPresentation.heapSize(range.getMax()) + ".";
+        }
+        if (used.size() < samples.size()) summary += " Some readings are unavailable.";
+        return summary + " " + SCALE;
     }
 
     void setSamplesVisible(boolean visible) {

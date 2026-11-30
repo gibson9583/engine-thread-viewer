@@ -34,7 +34,7 @@ final class ThreadPresentation {
                 + heapSize(committed) + " committed";
     }
 
-    private static String heapSize(Long bytes) {
+    static String heapSize(Long bytes) {
         if (bytes == null || bytes < 0) return "—";
         double mib = bytes / BYTES_PER_MIB;
         return mib >= 1024 ? String.format(Locale.ROOT, "%.1f GiB", mib / 1024)
