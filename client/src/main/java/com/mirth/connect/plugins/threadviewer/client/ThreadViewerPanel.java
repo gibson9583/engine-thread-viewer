@@ -12,6 +12,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -238,7 +239,11 @@ public class ThreadViewerPanel extends JPanel {
         table.getColumnModel().getColumn(ALLOCATION_COLUMN).setCellRenderer(new DefaultTableCellRenderer() {
             @Override protected void setValue(Object value) {
                 setHorizontalAlignment(javax.swing.SwingConstants.RIGHT);
-                super.setValue(value instanceof Double rate ? String.format(Locale.ROOT, "%.2f", rate) : "—");
+                if (value instanceof Double rate && !rate.isNaN()) {
+                    super.setValue(rate > 0 && rate < 0.01 ? "<0.01" : String.format(Locale.ROOT, "%.2f", rate));
+                } else {
+                    super.setValue("—");
+                }
             }
         });
         table.setTableHeader(new JTableHeader(table.getColumnModel()) {
@@ -257,7 +262,17 @@ public class ThreadViewerPanel extends JPanel {
         int allocationWidth = header.getFontMetrics(header.getFont()).stringWidth(COLUMN_NAMES[ALLOCATION_COLUMN]) + 24;
         table.getColumnModel().getColumn(ALLOCATION_COLUMN).setMinWidth(allocationWidth);
 
-        sorter = new TableRowSorter<>(tableModel);
+        sorter = new TableRowSorter<>(tableModel) {
+            @Override public Comparator<?> getComparator(int column) {
+                if (column == ALLOCATION_COLUMN && getSortKeys().stream().anyMatch(key ->
+                        key.getColumn() == column && key.getSortOrder() == SortOrder.DESCENDING)) {
+                    // NaN sorts last naturally in ascending order. Keep it last when the sorter reverses this comparison.
+                    return Comparator.comparingDouble((Double rate) -> rate.isNaN() ? Double.NEGATIVE_INFINITY : rate);
+                }
+                return super.getComparator(column);
+            }
+        };
+        sorter.setSortsOnUpdates(true);
         table.setRowSorter(sorter);
         sorter.setSortKeys(List.of(
                 new javax.swing.RowSorter.SortKey(CPU_COLUMN, SortOrder.DESCENDING)));
@@ -300,6 +315,7 @@ public class ThreadViewerPanel extends JPanel {
         long currentGeneration = generation.incrementAndGet();
         refreshPendingGeneration.set(-1);
         memoryHistory.reset();
+        setLastMemoryCaptureVisible(false);
 
         toggleBtn.setText("Stop Monitoring");
         refreshBtn.setEnabled(false);
@@ -336,7 +352,8 @@ public class ThreadViewerPanel extends JPanel {
                     newScheduler.shutdown();
                     toggleBtn.setText("Start Monitoring");
                     refreshBtn.setEnabled(false);
-                    statusLabel.setText("Monitoring stopped.");
+                    setLastMemoryCaptureVisible(true);
+                    showStoppedStatus();
                     JOptionPane.showMessageDialog(ThreadViewerPanel.this,
                         "Failed to activate thread monitoring:\n" + msg,
                         "Thread Viewer", JOptionPane.ERROR_MESSAGE);
@@ -356,15 +373,11 @@ public class ThreadViewerPanel extends JPanel {
         long stoppedGeneration = generation.getAndIncrement();
         stopPolling();
         memoryHistory.clearAllocationBaseline();
+        setLastMemoryCaptureVisible(true);
 
         toggleBtn.setText("Start Monitoring");
         refreshBtn.setEnabled(false);
-        ThreadSnapshot snap = lastSnapshot.get();
-        String threadCount = snap != null
-                ? String.format("Monitoring stopped. (Last snapshot: %d threads)",
-                    snap.getTotalThreadCount())
-                : "Monitoring stopped.";
-        statusLabel.setText(threadCount);
+        showStoppedStatus();
 
         ScheduledExecutorService sched = schedulerRef.getAndSet(null);
         if (sched != null && !sched.isShutdown()) {
@@ -406,6 +419,7 @@ public class ThreadViewerPanel extends JPanel {
 
     private void startPolling(long currentGeneration, ScheduledExecutorService sched) {
         if (isCurrent(currentGeneration) && !sched.isShutdown()) {
+            statusLabel.setText("Waiting for first capture...");
             refreshBtn.setEnabled(true);
             pollFuture = sched.scheduleWithFixedDelay(
                     () -> fetchSnapshot(currentGeneration), 0, POLL_INTERVAL_SECONDS, TimeUnit.SECONDS);
@@ -453,6 +467,19 @@ public class ThreadViewerPanel extends JPanel {
     }
 
     // ── UI updates ───────────────────────────────────────────
+
+    private void showStoppedStatus() {
+        ThreadSnapshot snapshot = lastSnapshot.get();
+        statusLabel.setText(snapshot == null ? "Monitoring stopped." :
+                String.format("Monitoring stopped. (Last snapshot: %d threads)", snapshot.getTotalThreadCount()));
+    }
+
+    private void setLastMemoryCaptureVisible(boolean visible) {
+        ThreadSnapshot snapshot = lastSnapshot.get();
+        heapLabel.setText(visible && snapshot != null ? ThreadPresentation.heapSummary(snapshot) : "JVM heap —");
+        heapTrend.setSamplesVisible(visible);
+        tableModel.setAllocationRatesVisible(visible);
+    }
 
     private void updateUI(ThreadSnapshot snapshot) {
         Long selectedId = selectedThreadId();
@@ -711,11 +738,20 @@ public class ThreadViewerPanel extends JPanel {
     private static class ThreadTableModel extends AbstractTableModel {
         private List<ThreadInfo> threads = List.of();
         private Map<Long, Double> allocationRates = Map.of();
+        private boolean allocationRatesVisible = true;
 
         void setThreads(List<ThreadInfo> data, Map<Long, Double> allocationRates) {
             this.threads = data != null ? data : List.of();
             this.allocationRates = allocationRates;
+            allocationRatesVisible = true;
             fireTableDataChanged();
+        }
+
+        void setAllocationRatesVisible(boolean visible) {
+            if (allocationRatesVisible != visible) {
+                allocationRatesVisible = visible;
+                if (!allocationRates.isEmpty()) fireTableRowsUpdated(0, threads.size() - 1);
+            }
         }
 
         ThreadInfo getThreadAt(int row) {
@@ -742,7 +778,8 @@ public class ThreadViewerPanel extends JPanel {
                 case 0 -> ti.getName();
                 case 1 -> ti.getState();
                 case CPU_COLUMN -> ti.getCpuTimeNanos() >= 0 ? ti.getCpuTimeNanos() / 1_000_000 : null;
-                case ALLOCATION_COLUMN -> allocationRates.get(ti.getThreadId());
+                case ALLOCATION_COLUMN -> allocationRatesVisible
+                        ? allocationRates.getOrDefault(ti.getThreadId(), Double.NaN) : Double.NaN;
                 case 4 -> ti.getCategory();
                 case 5 -> ti.getBlockedCount();
                 case 6 -> ti.getWaitedCount();

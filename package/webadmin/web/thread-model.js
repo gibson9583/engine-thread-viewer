@@ -44,6 +44,23 @@ function nullableCounter(value) {
     return Number.isSafeInteger(counter) && counter >= 0 ? counter : null;
 }
 
+// The engine sends Java longs as JSON numbers. Preserve large allocation counters
+// before JSON.parse can round them. The member delimiter and unescaped quotes
+// distinguish an actual field from counter-shaped text in a thread name or stack.
+export function preserveAllocationCounters(text) {
+    if (!text.trimStart().startsWith('{')) return text;
+    return text.replace(/([,{]\s*"allocatedBytes"\s*:\s*)([1-9]\d{15,})(?=\s*[,}])/g, '$1"$2"');
+}
+
+function allocationCounter(value) {
+    if (typeof value === 'number') {
+        return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+    }
+    if (typeof value !== 'string' || !/^\d{1,19}$/.test(value)) return null;
+    const bytes = BigInt(value);
+    return bytes <= 9223372036854775807n ? bytes : null;
+}
+
 export function normalizeThread(t, asList) {
     if (!t || typeof t !== 'object') return null;
     const cpuTimeNanos = num(t.cpuTimeNanos, -1);
@@ -58,7 +75,7 @@ export function normalizeThread(t, asList) {
         cpuTimeNanos,
         userTimeNanos: num(t.userTimeNanos, -1),
         cpuMs: cpuTimeNanos >= 0 ? Math.floor(cpuTimeNanos / 1_000_000) : -1,
-        allocatedBytes: nullableCounter(t.allocatedBytes),
+        allocatedBytes: allocationCounter(t.allocatedBytes),
         allocatedMBPerSecond: null,
         blockedCount: num(t.blockedCount),
         blockedTimeMs: num(t.blockedTimeMs, -1),
@@ -118,7 +135,7 @@ export function addAllocationRates(snapshot, previous) {
         const before = previousBytes.get(thread.threadId);
         const after = thread.allocatedBytes;
         if (thread.threadId > 0 && before != null && after !== null && after >= before) {
-            thread.allocatedMBPerSecond = (after - before) / BYTES_PER_MB / elapsedSeconds;
+            thread.allocatedMBPerSecond = Number(after - before) / BYTES_PER_MB / elapsedSeconds;
         }
     }
 }

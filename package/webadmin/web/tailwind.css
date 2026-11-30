@@ -21,9 +21,20 @@
 }
 @source "./plugin.jsx";
 
+/* The dashboard's default log dock is too short for both a chart and thread rows.
+   Scope the preferred height to this tab. The host splitter's inline height wins. */
+.dash-dock:has(.thread-viewer-panel) {
+  height: clamp(min(18rem, 65%), 52%, 28rem);
+}
+.thread-viewer-panel {
+  container: thread-viewer / size;
+}
+
 /* Keep the host's controls, table typography and theme tokens. */
 .thread-viewer-panel .thread-viewer-toolbar {
   flex: none;
+  max-block-size: max(3rem, 25cqh);
+  overflow-y: auto;
   gap: 6px;
   padding: 6px 8px;
   padding-inline-start: 13px; /* Match the dashboard dock tabs. */
@@ -48,8 +59,20 @@
   min-width: 0;
   height: 31px;
 }
-.thread-viewer-toolbar .thread-viewer-status {
+.thread-viewer-diagnostics {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 12px;
+  padding: 2px 8px 2px 13px;
+  background: var(--bg2);
+  font-size: 11px;
+}
+.thread-viewer-diagnostics .thread-viewer-status {
   min-width: 0;
+  max-block-size: 3lh;
+  overflow-y: auto;
   overflow-wrap: anywhere;
 }
 /* Match the dashboard channel row's content height, with density padding inherited from .dt. */
@@ -90,7 +113,7 @@
 }
 /* Preserve a usable table viewport when the host dock has to scroll vertically. */
 .thread-viewer-heap + .thread-viewer-table-viewport {
-  min-block-size: 5rem;
+  min-block-size: 3.75rem;
 }
 .thread-viewer-heap-header, .thread-viewer-heap-summary {
   display: flex;
@@ -207,5 +230,25 @@
   }
   .thread-viewer-heap-chart {
     block-size: 60px;
+  }
+}
+
+@container thread-viewer (max-height: 22rem) {
+  .thread-viewer-heap-chart {
+    block-size: 40px;
+  }
+}
+/* Keep the chart and a thread row in view together in a shallow dock. The
+   summary and sampling fields share one scrollable row at this size. */
+@container thread-viewer (max-height: 18rem) {
+  .thread-viewer-heap-header {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+  }
+  .thread-viewer-heap-header > * {
+    flex: none;
+  }
+  .thread-viewer-heap-chart {
+    block-size: 32px;
   }
 }

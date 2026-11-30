@@ -24,8 +24,12 @@ final class HeapTrend extends JLabel {
 
     void setSamples(List<HeapSample> samples) {
         this.samples = samples;
-        setVisible(samples.stream().anyMatch(sample -> sample.usedBytes() != null));
+        setSamplesVisible(true);
         repaint();
+    }
+
+    void setSamplesVisible(boolean visible) {
+        setVisible(visible && samples.stream().anyMatch(sample -> sample.usedBytes() != null));
     }
 
     @Override

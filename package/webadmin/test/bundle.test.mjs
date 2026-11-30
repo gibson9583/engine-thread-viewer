@@ -23,7 +23,8 @@ function fixture(widths = null, preferences = new Map()) {
         React: { useReducer: () => [0, () => {}], useEffect: () => {}, useRef: () => ({ current: null }),
             useMemo: compute => compute(), useState: value => [value, () => {}], useId: () => 'field-error',
             createElement: node },
-        api: { asList, server: { id: async () => 'engine-a' } },
+        api: { asList, parseBody: text => JSON.parse(text)['com.mirth.connect.plugins.threadviewer.shared.ThreadSnapshot'],
+            server: { id: async () => 'engine-a' } },
         store: { getState: key => state.get(key), subscribe: (key, listener) => subscriptions.set(key, listener) },
         registerDashboardTab() {},
         router: { currentPath: () => '/dashboard' },
@@ -300,10 +301,29 @@ function memorySample(uptime, allocatedBytes) {
         threads: [{ ...snapshot.threads[0], allocatedBytes }] };
 }
 
+function wireSample(uptime, allocatedBytes) {
+    return JSON.stringify({ 'com.mirth.connect.plugins.threadviewer.shared.ThreadSnapshot': memorySample(uptime, allocatedBytes) });
+}
+
+test('fetches raw engine JSON and keeps a one-byte delta near the Java long limit', async () => {
+    const f = fixture();
+    f.store.monitoring = true;
+    let samples = 0;
+    f.api.get = async (path, params, options) => {
+        assert.equal(path, '/extensions/threadviewer/threads');
+        assert.equal(options.raw, true);
+        const bytes = ['9223372036854775806', '9223372036854775807'][samples++];
+        return wireSample(samples * 1000, 0).replace('"allocatedBytes":0', '"allocatedBytes":' + bytes);
+    };
+    await f.fetchSnapshot();
+    await f.fetchSnapshot();
+    assert.equal(f.store.snapshot.threads[0].allocatedMBPerSecond, 0.000001);
+});
+
 test('a failed read retains the sample, and rates resume using elapsed time between successful reads', async () => {
     const f = fixture();
     f.store.monitoring = true;
-    f.api.get = async () => memorySample(5000, 10 * MB);
+    f.api.get = async () => wireSample(5000, 10 * MB);
     await f.fetchSnapshot();
     const first = f.store.snapshot;
     assert.equal(first.threads[0].allocatedMBPerSecond, null);
@@ -314,7 +334,7 @@ test('a failed read retains the sample, and rates resume using elapsed time betw
     assert.equal(f.store.heapHistory.length, 1);
     assert.match(f.store.error, /temporarily unavailable/);
 
-    f.api.get = async () => memorySample(13000, 30 * MB);
+    f.api.get = async () => wireSample(13000, 30 * MB);
     await f.fetchSnapshot();
     assert.equal(f.store.snapshot.threads[0].allocatedMBPerSecond, 2.5);
     assert.equal(textContent(collect(f.ThreadRow({ t: f.store.snapshot.threads[0] }), n => n.type === 'td')[3]), '2.50');
@@ -326,9 +346,9 @@ test('stopped rates remain visible and earlier requests cannot mutate a new or r
     const f = fixture();
     f.store.monitoring = true;
     f.api.post = async () => true;
-    f.api.get = async () => memorySample(1000, 10 * MB);
+    f.api.get = async () => wireSample(1000, 10 * MB);
     await f.fetchSnapshot();
-    f.api.get = async () => memorySample(3000, 20 * MB);
+    f.api.get = async () => wireSample(3000, 20 * MB);
     await f.fetchSnapshot();
 
     let finishOld;
@@ -342,13 +362,13 @@ test('stopped rates remain visible and earlier requests cannot mutate a new or r
     f.api.get = () => new Promise(resolve => { finishNew = resolve; });
     await f.startMonitoring();
     assert.match(textContent(collect(f.ThreadRow({ t: f.store.snapshot.threads[0] }), n => n.type === 'td')[3]), /—/);
-    finishNew(memorySample(4500, 35 * MB));
+    finishNew(wireSample(4500, 35 * MB));
     await new Promise(setImmediate);
     const newSample = f.store.snapshot;
     assert.equal(newSample.sampleUptimeMillis, 4500);
     assert.equal(newSample.threads[0].allocatedMBPerSecond, null);
     assert.equal(f.store.heapHistory.length, 1);
-    finishOld(memorySample(4000, 30 * MB));
+    finishOld(wireSample(4000, 30 * MB));
     await oldCapture;
     assert.equal(f.store.snapshot, newSample);
 
@@ -356,7 +376,7 @@ test('stopped rates remain visible and earlier requests cannot mutate a new or r
     f.api.get = () => new Promise(resolve => { finishReset = resolve; });
     const resetCapture = f.fetchSnapshot();
     f.resetSession();
-    finishReset(memorySample(5500, 50 * MB));
+    finishReset(wireSample(5500, 50 * MB));
     await resetCapture;
     assert.equal(f.store.snapshot, null);
     assert.equal(f.store.heapHistory.length, 0);
@@ -398,6 +418,36 @@ test('heap history always has a chart area and allocation sort keeps unavailable
     assert.deepEqual(Array.from(f.filteredThreads(), t => t.threadId), [92, 91, 90]);
 });
 
+test('deadlock and capture errors stay outside the scrolling toolbar', () => {
+    const f = fixture();
+    f.store.monitoring = true;
+    f.store.snapshot = f.normalizeSnapshot({ ...memorySample(1000, 0), deadlockDetected: true });
+    f.store.error = 'Capture failed';
+    const tab = f.ThreadViewerTab();
+    const toolbar = collect(tab, n => n.props.className?.split(/\s+/).includes('thread-viewer-toolbar'))[0];
+    const diagnostics = collect(tab, n => n.props.className === 'thread-viewer-diagnostics')[0];
+    assert.ok(toolbar && diagnostics);
+    assert.equal(collect(toolbar, n => n.props.role === 'alert' || n.props.role === 'status').length, 0);
+    assert.match(textContent(collect(diagnostics, n => n.props.role === 'alert')[0]), /DEADLOCK DETECTED/);
+    assert.match(textContent(collect(diagnostics, n => n.props.role === 'status')[0]), /Capture failed/);
+});
+
+test('the accessible heap chart describes both series across the visible window', () => {
+    const f = fixture();
+    const describe = committed => {
+        const used = [100, 500, 250];
+        const history = committed.map((v, i) => ({ sampleUptimeMillis: i * 1000,
+            heapUsedBytes: used[i] * MiB, heapCommittedBytes: v === null ? null : v * MiB }));
+        const chart = f.HeapTrend({ history, maxBytes: 1024 * MiB, sampleCount: history.length });
+        return collect(chart, n => n.type === 'canvas')[0].props['aria-label'];
+    };
+    assert.match(describe([500, 500, 500]), /Committed stayed at 500 MiB/);
+    const spike = describe([500, 900, 500]);
+    assert.match(spike, /Used range 100 MiB to 500 MiB/);
+    assert.match(spike, /Committed range 500 MiB to 900 MiB, from 500 MiB to 500 MiB/);
+    assert.match(describe([null, null, null]), /Committed values unavailable/);
+});
+
 test('sampling settings are saved independently by authenticated account and engine', async () => {
     const preferences = new Map();
     const original = fixture(null, preferences);
@@ -422,9 +472,29 @@ test('sampling settings are saved independently by authenticated account and eng
     await otherEngine.syncSamplingSettings();
     assert.equal(otherEngine.store.sampling.intervalSeconds, 5);
     otherEngine.setSamplingSetting('historyMinutes', 20);
-    assert.equal(preferences.size, 3);
-    assert.equal(JSON.parse(preferences.get(reload.store.samplingKey)).intervalSeconds, 18);
-    assert.equal(JSON.parse(preferences.get(original.store.samplingKey)).intervalSeconds, 9);
+    const readAccount = fixture(null, preferences);
+    await readAccount.syncSamplingSettings();
+    assert.equal(readAccount.store.sampling.intervalSeconds, 9);
+    readAccount.register(readAccount.platform);
+    readAccount.setUser({ id: 2 });
+    await readAccount.syncSamplingSettings();
+    assert.equal(readAccount.store.sampling.intervalSeconds, 18);
+});
+
+test('independent tab edits preserve both fields and pick up older saved settings', async () => {
+    const preferences = new Map([['thread-viewer.sampling:["engine-a","1"]',
+        JSON.stringify({ intervalSeconds: 10, historyMinutes: 7 })]]);
+    const first = fixture(null, preferences);
+    const second = fixture(null, preferences);
+    await Promise.all([first.syncSamplingSettings(), second.syncSamplingSettings()]);
+    assert.equal(first.store.sampling.intervalSeconds, 10);
+    assert.equal(second.store.sampling.historyMinutes, 7);
+    first.setSamplingSetting('intervalSeconds', 12);
+    second.setSamplingSetting('historyMinutes', 20);
+    const reopened = fixture(null, preferences);
+    await reopened.syncSamplingSettings();
+    assert.equal(reopened.store.sampling.intervalSeconds, 12);
+    assert.equal(reopened.store.sampling.historyMinutes, 20);
 });
 
 test('unresolved engine ID cannot leak settings across sessions or overwrite saved values', async () => {
@@ -453,6 +523,14 @@ test('unresolved engine ID cannot leak settings across sessions or overwrite sav
     assert.equal(reloaded.store.sampling.historyMinutes, 20);
     assert.equal(reloaded.store.sampling.intervalSeconds, 15);
 
+    // An explicit edit to the displayed default also wins over the pending lookup.
+    const resetInterval = fixture(null, preferences);
+    const lookup = resetInterval.syncSamplingSettings();
+    resetInterval.setSamplingSetting('intervalSeconds', 5);
+    await lookup;
+    assert.equal(resetInterval.store.sampling.intervalSeconds, 5);
+    assert.equal(resetInterval.store.sampling.historyMinutes, 20);
+
     const blocked = fixture();
     blocked.localStorage.getItem = blocked.localStorage.setItem = () => { throw new Error('storage denied'); };
     await blocked.syncSamplingSettings();
@@ -464,17 +542,33 @@ test('numeric sampling input applies valid whole seconds and reschedules without
     const f = fixture();
     await f.syncSamplingSettings();
     f.store.monitoring = true;
-    f.api.get = async () => memorySample(5000, 20 * MB);
+    f.api.get = async () => wireSample(5000, 20 * MB);
     await f.fetchSnapshot();
     assert.deepEqual([...f.timers.values()].map(timer => timer.delay), [5000]);
-    const control = f.SamplingField({ name: 'intervalSeconds', label: 'Sample every', unit: 's', value: 5 });
-    const input = collect(control, n => n.type === 'input')[0];
+    const states = [];
+    let hook = 0;
+    f.platform.React.useState = initial => {
+        const slot = hook++;
+        if (!(slot in states)) states[slot] = initial;
+        return [states[slot], next => { states[slot] = next; }];
+    };
+    const render = (value = f.store.sampling.intervalSeconds) => {
+        hook = 0;
+        const field = f.SamplingField({ name: 'intervalSeconds', label: 'Sample every', unit: 's', value });
+        return collect(field, n => n.type === 'input')[0];
+    };
+    const input = render();
     assert.equal(input.props.type, 'number');
     assert.equal(input.props.min, 1);
     assert.equal(input.props.max, 60);
-    input.props.onBlur({ currentTarget: { validity: { valid: false }, valueAsNumber: 0 } });
+    input.props.onChange({ currentTarget: { value: '0', validity: { valid: false } } });
+    render().props.onBlur({ currentTarget: { validity: { valid: false }, valueAsNumber: 0 } });
     assert.equal(f.store.sampling.intervalSeconds, 5);
-    input.props.onKeyDown({ key: 'Enter', currentTarget: { validity: { valid: true }, valueAsNumber: 15 } });
+    render().props.onChange({ currentTarget: { value: '15', validity: { valid: true } } });
+    const afterSettingsLoad = render(20);
+    assert.equal(afterSettingsLoad.props.value, '15');
+    afterSettingsLoad.props.onKeyDown({ key: 'Enter', currentTarget: { validity: { valid: true }, valueAsNumber: 15 } });
+    assert.equal(render().props.value, '15');
     assert.deepEqual([...f.timers.values()].map(timer => timer.delay), [15000]);
 
     let finish;
@@ -482,11 +576,71 @@ test('numeric sampling input applies valid whole seconds and reschedules without
     const inFlight = f.fetchSnapshot();
     f.setSamplingSetting('intervalSeconds', 1);
     assert.equal(f.timers.size, 0);
-    finish(memorySample(15500, 41 * MB));
+    finish(wireSample(15500, 41 * MB));
     await inFlight;
     assert.deepEqual([...f.timers.values()].map(timer => timer.delay), [1000]);
     assert.equal(f.store.snapshot.threads[0].allocatedMBPerSecond, 2);
     f.api.post = async () => null;
     f.stopMonitoring();
     assert.equal(f.timers.size, 0);
+});
+
+test('successful captures recover saved settings after an identity failure without flooding the endpoint', async () => {
+    const f = fixture(null, new Map([['thread-viewer.sampling:["engine-a","1"]:intervalSeconds', '17']]));
+    let requests = 0;
+    f.api.server.id = async () => {
+        if (++requests === 1) throw new Error('Engine unavailable');
+        return 'engine-a';
+    };
+    await f.syncSamplingSettings();
+    f.store.monitoring = true;
+    f.api.get = async () => wireSample(1000, 0);
+    await f.fetchSnapshot();
+    await f.fetchSnapshot();
+    assert.equal(requests, 1);
+
+    const retry = f.store.samplingRetryTimer;
+    const cooldown = f.timers.get(retry);
+    assert.equal(cooldown.delay, 5000);
+    f.timers.delete(retry);
+    cooldown.callback();
+    assert.equal(requests, 1, 'Without pending edits, wait for a successful capture');
+    await f.fetchSnapshot();
+    await f.store.samplingLookup;
+    assert.equal(requests, 2);
+    assert.equal(f.store.sampling.intervalSeconds, 17);
+    assert.deepEqual([...f.timers.values()].map(timer => timer.delay), [17000]);
+});
+
+test('pending edits survive ID failures with monitoring stopped and retries end with the session', async () => {
+    const preferences = new Map();
+    const f = fixture(null, preferences);
+    f.register(f.platform);
+    f.api.server.id = async () => { throw new Error('Engine unavailable'); };
+    f.setSamplingSetting('intervalSeconds', 15);
+    await f.store.samplingLookup;
+    for (const delay of [5000, 10000, 20000, 40000, 60000, 60000]) {
+        assert.equal(f.timers.size, 1);
+        const [id, timer] = [...f.timers][0];
+        assert.equal(timer.delay, delay);
+        f.timers.delete(id);
+        timer.callback();
+        await f.store.samplingLookup;
+    }
+    f.api.server.id = async () => 'engine-a';
+    const [id, timer] = [...f.timers][0];
+    f.timers.delete(id);
+    timer.callback();
+    await f.store.samplingLookup;
+    assert.equal(preferences.get('thread-viewer.sampling:["engine-a","1"]:intervalSeconds'), '15');
+    assert.equal(f.timers.size, 0);
+
+    f.setUser({ id: 2 });
+    f.api.server.id = async () => '';
+    f.setSamplingSetting('intervalSeconds', 11);
+    await f.store.samplingLookup;
+    assert.deepEqual([...f.timers.values()].map(timer => timer.delay), [5000]);
+    f.setUser(null);
+    assert.equal(f.timers.size, 0);
+    assert.equal(preferences.size, 1);
 });

@@ -17,20 +17,25 @@ export function samplingKey(serverId, userId) {
     return 'thread-viewer.sampling:' + JSON.stringify([serverId.trim(), userId]);
 }
 
-export function loadSamplingSettings(key) {
+function readSavedValue(key) {
     try {
-        const saved = JSON.parse(localStorage.getItem(key));
-        return Object.fromEntries(Object.entries(SAMPLING_FIELDS).map(([name, field]) => [
-            name, isSamplingValue(field, saved?.[name]) ? saved[name] : field.defaultValue
-        ]));
+        return JSON.parse(localStorage.getItem(key));
     } catch {
-        return DEFAULT_SAMPLING;
+        return null;
     }
 }
 
-export function saveSamplingSettings(key, settings) {
+export function loadSamplingSettings(key) {
+    const legacy = readSavedValue(key);
+    return Object.fromEntries(Object.entries(SAMPLING_FIELDS).map(([name, field]) => {
+        const value = readSavedValue(key + ':' + name) ?? legacy?.[name];
+        return [name, isSamplingValue(field, value) ? value : field.defaultValue];
+    }));
+}
+
+export function saveSamplingSetting(key, name, value) {
     try {
-        localStorage.setItem(key, JSON.stringify(settings));
+        localStorage.setItem(key + ':' + name, JSON.stringify(value));
     } catch {
         // Users can still customize this session when browser storage is unavailable.
     }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { decodeSnapshot as normalizeSnapshot, channelOptions, categoryOptions, filterThreads,
+import { decodeSnapshot as normalizeSnapshot, preserveAllocationCounters, channelOptions, categoryOptions, filterThreads,
     detailText, addAllocationRates, appendHeapSample, heapHistoryWithin } from '../web/thread-model.js';
 
 import { asList } from './wire-fixture.mjs';
@@ -118,8 +118,35 @@ test('decodes optional counters without replacing missing quantities or genuine 
     assert.equal(sample.heapCommittedBytes, 16 * MiB);
     assert.equal(sample.heapMaxBytes, null);
     assert.equal(sample.sampleUptimeMillis, 0);
-    assert.equal(sample.threads[0].allocatedBytes, 0);
+    assert.equal(sample.threads[0].allocatedBytes, 0n);
     assert.equal(sample.threads[1].allocatedBytes, null);
+});
+
+test('preserves long counter literals without changing quoted content or unrelated numbers', () => {
+    const nearMax = '9223372036854775806';
+    const stack = '{"allocatedBytes":9223372036854775806}, "allocatedBytes":9223372036854775807';
+    const raw = `{ "allocatedBytes" : ${nearMax} , "frames":${JSON.stringify(stack)}, "other":1000000000000000 }`;
+    const parsed = JSON.parse(preserveAllocationCounters(raw));
+    assert.equal(parsed.allocatedBytes, nearMax);
+    assert.equal(parsed.frames, stack);
+    assert.equal(parsed.other, 1000000000000000);
+    for (const body of ['{"allocatedBytes":0}', '{"allocatedBytes":"9223372036854775806"}',
+        '{"allocatedBytes":-1000000000000000}', '{"allocatedBytes":1000000000000000.5}',
+        '<name>{"allocatedBytes":9223372036854775806}</name>']) {
+        assert.equal(preserveAllocationCounters(body), body);
+    }
+});
+
+test('preserves one-byte allocation deltas across the safe-number boundary and near Long.MAX_VALUE', () => {
+    for (const [earlier, later] of [[Number.MAX_SAFE_INTEGER, '9007199254740992'],
+        ['9223372036854775806', '9223372036854775807']]) {
+        const before = memorySample(1000, [thread({ allocatedBytes: earlier })]);
+        const after = memorySample(2000, [thread({ allocatedBytes: later })]);
+        addAllocationRates(after, before);
+        assert.equal(after.threads[0].allocatedMBPerSecond, 0.000001);
+    }
+    const invalid = memorySample(1000, [thread({ allocatedBytes: '9223372036854775808' })]);
+    assert.equal(invalid.threads[0].allocatedBytes, null);
 });
 
 test('calculates allocation from actual JVM elapsed time and keeps unavailable rates distinct', () => {

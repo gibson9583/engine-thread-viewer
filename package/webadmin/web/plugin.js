@@ -216,8 +216,16 @@ var TV_CSS = `/*! tailwindcss v4.3.2 | MIT License | https://tailwindcss.com */
     user-select: none;
   }
 }
+.dash-dock:has(.thread-viewer-panel) {
+  height: clamp(min(18rem, 65%), 52%, 28rem);
+}
+.thread-viewer-panel {
+  container: thread-viewer / size;
+}
 .thread-viewer-panel .thread-viewer-toolbar {
   flex: none;
+  max-block-size: max(3rem, 25cqh);
+  overflow-y: auto;
   gap: 6px;
   padding: 6px 8px;
   padding-inline-start: 13px;
@@ -241,8 +249,20 @@ var TV_CSS = `/*! tailwindcss v4.3.2 | MIT License | https://tailwindcss.com */
   min-width: 0;
   height: 31px;
 }
-.thread-viewer-toolbar .thread-viewer-status {
+.thread-viewer-diagnostics {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 12px;
+  padding: 2px 8px 2px 13px;
+  background: var(--bg2);
+  font-size: 11px;
+}
+.thread-viewer-diagnostics .thread-viewer-status {
   min-width: 0;
+  max-block-size: 3lh;
+  overflow-y: auto;
   overflow-wrap: anywhere;
 }
 .thread-viewer tbody td {
@@ -280,7 +300,7 @@ var TV_CSS = `/*! tailwindcss v4.3.2 | MIT License | https://tailwindcss.com */
   font-variant-numeric: tabular-nums;
 }
 .thread-viewer-heap + .thread-viewer-table-viewport {
-  min-block-size: 5rem;
+  min-block-size: 3.75rem;
 }
 .thread-viewer-heap-header, .thread-viewer-heap-summary {
   display: flex;
@@ -400,6 +420,23 @@ var TV_CSS = `/*! tailwindcss v4.3.2 | MIT License | https://tailwindcss.com */
   }
   .thread-viewer-heap-chart {
     block-size: 60px;
+  }
+}
+@container thread-viewer (max-height: 22rem) {
+  .thread-viewer-heap-chart {
+    block-size: 40px;
+  }
+}
+@container thread-viewer (max-height: 18rem) {
+  .thread-viewer-heap-header {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+  }
+  .thread-viewer-heap-header > * {
+    flex: none;
+  }
+  .thread-viewer-heap-chart {
+    block-size: 32px;
   }
 }
 @property --tw-rotate-x {
@@ -534,20 +571,23 @@ function samplingKey(serverId, userId) {
   if (typeof serverId !== "string" || !serverId.trim() || !userId) return null;
   return "thread-viewer.sampling:" + JSON.stringify([serverId.trim(), userId]);
 }
-function loadSamplingSettings(key) {
+function readSavedValue(key) {
   try {
-    const saved = JSON.parse(localStorage.getItem(key));
-    return Object.fromEntries(Object.entries(SAMPLING_FIELDS).map(([name, field]) => [
-      name,
-      isSamplingValue(field, saved?.[name]) ? saved[name] : field.defaultValue
-    ]));
+    return JSON.parse(localStorage.getItem(key));
   } catch {
-    return DEFAULT_SAMPLING;
+    return null;
   }
 }
-function saveSamplingSettings(key, settings) {
+function loadSamplingSettings(key) {
+  const legacy = readSavedValue(key);
+  return Object.fromEntries(Object.entries(SAMPLING_FIELDS).map(([name, field]) => {
+    const value = readSavedValue(key + ":" + name) ?? legacy?.[name];
+    return [name, isSamplingValue(field, value) ? value : field.defaultValue];
+  }));
+}
+function saveSamplingSetting(key, name, value) {
   try {
-    localStorage.setItem(key, JSON.stringify(settings));
+    localStorage.setItem(key + ":" + name, JSON.stringify(value));
   } catch {
   }
 }
@@ -598,6 +638,18 @@ function nullableCounter(value) {
   const counter = Number(value);
   return Number.isSafeInteger(counter) && counter >= 0 ? counter : null;
 }
+function preserveAllocationCounters(text) {
+  if (!text.trimStart().startsWith("{")) return text;
+  return text.replace(/([,{]\s*"allocatedBytes"\s*:\s*)([1-9]\d{15,})(?=\s*[,}])/g, '$1"$2"');
+}
+function allocationCounter(value) {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+  }
+  if (typeof value !== "string" || !/^\d{1,19}$/.test(value)) return null;
+  const bytes = BigInt(value);
+  return bytes <= 9223372036854775807n ? bytes : null;
+}
 function normalizeThread(t, asList) {
   if (!t || typeof t !== "object") return null;
   const cpuTimeNanos = num(t.cpuTimeNanos, -1);
@@ -612,7 +664,7 @@ function normalizeThread(t, asList) {
     cpuTimeNanos,
     userTimeNanos: num(t.userTimeNanos, -1),
     cpuMs: cpuTimeNanos >= 0 ? Math.floor(cpuTimeNanos / 1e6) : -1,
-    allocatedBytes: nullableCounter(t.allocatedBytes),
+    allocatedBytes: allocationCounter(t.allocatedBytes),
     allocatedMBPerSecond: null,
     blockedCount: num(t.blockedCount),
     blockedTimeMs: num(t.blockedTimeMs, -1),
@@ -669,7 +721,7 @@ function addAllocationRates(snapshot, previous) {
     const before = previousBytes.get(thread.threadId);
     const after = thread.allocatedBytes;
     if (thread.threadId > 0 && before != null && after !== null && after >= before) {
-      thread.allocatedMBPerSecond = (after - before) / BYTES_PER_MB / elapsedSeconds;
+      thread.allocatedMBPerSecond = Number(after - before) / BYTES_PER_MB / elapsedSeconds;
     }
   }
 }
@@ -802,6 +854,8 @@ function ensureStyle() {
   }
 }
 var normalizeSnapshot = (raw) => decodeSnapshot(raw, api.asList);
+var INITIAL_SETTINGS_RETRY_MS = 5e3;
+var MAX_SETTINGS_RETRY_MS = 6e4;
 var store = {
   monitoring: false,
   starting: false,
@@ -812,6 +866,8 @@ var store = {
   sampling: DEFAULT_SAMPLING,
   samplingKey: null,
   samplingLookup: null,
+  samplingRetryTimer: null,
+  samplingRetryDelay: INITIAL_SETTINGS_RETRY_MS,
   pendingSamplingSettings: {},
   samplingGeneration: 0,
   error: null,
@@ -887,28 +943,39 @@ function applySamplingSettings(settings) {
 }
 function syncSamplingSettings() {
   const userId = samplingUserId();
-  if (!userId || store.samplingKey || store.samplingLookup) return store.samplingLookup;
+  if (!userId || store.samplingKey || store.samplingLookup || store.samplingRetryTimer !== null) {
+    return store.samplingLookup;
+  }
   const lookup = Promise.resolve().then(() => api.server?.id ? api.server.id() : api.get("/server/id", null, { raw: true })).then((serverId) => {
     if (store.samplingLookup !== lookup || samplingUserId() !== userId) return;
     const key = samplingKey(serverId, userId);
     if (!key) return;
     const settings = { ...loadSamplingSettings(key), ...store.pendingSamplingSettings };
-    if (Object.keys(store.pendingSamplingSettings).length) saveSamplingSettings(key, settings);
+    for (const [name, value] of Object.entries(store.pendingSamplingSettings)) {
+      saveSamplingSetting(key, name, value);
+    }
     store.pendingSamplingSettings = {};
     store.samplingKey = key;
     applySamplingSettings(settings);
   }).catch(() => {
   }).finally(() => {
-    if (store.samplingLookup === lookup) store.samplingLookup = null;
+    if (store.samplingLookup !== lookup) return;
+    store.samplingLookup = null;
+    if (store.samplingKey) return;
+    store.samplingRetryTimer = setTimeout(() => {
+      store.samplingRetryTimer = null;
+      if (Object.keys(store.pendingSamplingSettings).length) syncSamplingSettings();
+    }, store.samplingRetryDelay);
+    store.samplingRetryDelay = Math.min(store.samplingRetryDelay * 2, MAX_SETTINGS_RETRY_MS);
   });
   store.samplingLookup = lookup;
   return lookup;
 }
 function setSamplingSetting(name, value) {
-  if (!isSamplingValue(SAMPLING_FIELDS[name], value) || store.sampling[name] === value) return;
+  if (!isSamplingValue(SAMPLING_FIELDS[name], value)) return;
   const settings = { ...store.sampling, [name]: value };
   if (store.samplingKey) {
-    saveSamplingSettings(store.samplingKey, settings);
+    saveSamplingSetting(store.samplingKey, name, value);
   } else {
     store.pendingSamplingSettings[name] = value;
     syncSamplingSettings();
@@ -931,6 +998,9 @@ function resetSession() {
   store.sampling = DEFAULT_SAMPLING;
   store.samplingKey = null;
   store.samplingLookup = null;
+  clearTimeout(store.samplingRetryTimer);
+  store.samplingRetryTimer = null;
+  store.samplingRetryDelay = INITIAL_SETTINGS_RETRY_MS;
   store.pendingSamplingSettings = {};
   store.error = null;
   store.notInstalledStatus = null;
@@ -951,9 +1021,9 @@ async function fetchSnapshot() {
   store.fetching = true;
   const generation = store.samplingGeneration;
   try {
-    const raw = await api.get(EXT + "/threads");
+    const text = await api.get(EXT + "/threads", null, { raw: true });
     if (generation !== store.samplingGeneration) return;
-    const snapshot = normalizeSnapshot(raw);
+    const snapshot = normalizeSnapshot(api.parseBody(preserveAllocationCounters(text)));
     if (!snapshot) throw new Error("The server returned an empty thread snapshot.");
     addAllocationRates(snapshot, store.allocationBaseline);
     store.heapHistory = appendHeapSample(store.heapHistory, snapshot);
@@ -961,6 +1031,7 @@ async function fetchSnapshot() {
     store.snapshot = snapshot;
     store.error = null;
     store.notInstalledStatus = null;
+    if (!store.samplingKey) syncSamplingSettings();
   } catch (e) {
     if (generation === store.samplingGeneration) {
       store.error = e.message;
@@ -1216,6 +1287,15 @@ function exportThreadDump() {
     "text/plain"
   );
 }
+function describeHeapSeries(history, field, label) {
+  const values = history.map((sample) => sample[field]).filter((value) => value != null);
+  if (!values.length) return `${label} values unavailable.`;
+  if (values.length === 1) return `${label} ${formatHeapBytes(values[0])}.`;
+  const low = Math.min(...values);
+  const high = Math.max(...values);
+  if (low === high) return `${label} stayed at ${formatHeapBytes(low)}.`;
+  return `${label} range ${formatHeapBytes(low)} to ${formatHeapBytes(high)}, from ${formatHeapBytes(values[0])} to ${formatHeapBytes(values.at(-1))}.`;
+}
 function HeapTrend({ history, maxBytes, sampleCount, emptyText }) {
   const canvasRef = React.useRef(null);
   const start = history[0]?.sampleUptimeMillis ?? 0;
@@ -1285,18 +1365,21 @@ function HeapTrend({ history, maxBytes, sampleCount, emptyText }) {
       unsubscribeTheme?.();
     };
   }, [history, start, elapsed, scaleMax]);
-  const used = history.map((point) => point.heapUsedBytes).filter((value) => value !== null);
   const seconds = Math.round(elapsed / 1e3);
   const duration = seconds >= 60 ? `${Math.floor(seconds / 60)} min ${seconds % 60} s` : `${seconds || "<1"} s`;
   const sampleLabel = sampleCount === 1 ? "1 sample" : `${sampleCount} samples over ${duration}`;
-  const usedRange = used.length ? `Used range ${formatHeapBytes(Math.min(...used))} to ${formatHeapBytes(Math.max(...used))}.` : "Used values unavailable.";
+  const chartDescription = sampleCount ? [
+    `Heap used and committed, ${sampleLabel}.`,
+    describeHeapSeries(history, "heapUsedBytes", "Used"),
+    describeHeapSeries(history, "heapCommittedBytes", "Committed")
+  ].join(" ") : void 0;
   return /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-heap-history" }, /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-heap-plot" }, /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-heap-scale", "aria-hidden": "true" }, /* @__PURE__ */ React.createElement("span", null, sampleCount || maxBytes !== null ? formatHeapBytes(scaleMax) : "\u2014"), /* @__PURE__ */ React.createElement("span", null, "0 MiB")), /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-heap-series" }, /* @__PURE__ */ React.createElement(
     "canvas",
     {
       ref: canvasRef,
       role: sampleCount ? "img" : void 0,
       "aria-hidden": sampleCount ? void 0 : true,
-      "aria-label": sampleCount ? `Heap used and committed, ${sampleLabel}. ${usedRange}` : void 0,
+      "aria-label": chartDescription,
       className: "thread-viewer-heap-chart"
     }
   ), !sampleCount && /* @__PURE__ */ React.createElement("span", { className: "thread-viewer-heap-empty" }, emptyText))), /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-heap-legend" }, /* @__PURE__ */ React.createElement("span", { className: "thread-viewer-heap-used" }, "Used"), /* @__PURE__ */ React.createElement("span", { className: "thread-viewer-heap-committed" }, "Committed"), sampleCount > 0 && /* @__PURE__ */ React.createElement("span", null, sampleCount === 1 ? sampleLabel : `${sampleCount} samples \xB7 ${duration}`)));
@@ -1374,21 +1457,18 @@ function ThreadRow({ t }) {
 }
 function SamplingField({ name, label, unit, value }) {
   const { min, max } = SAMPLING_FIELDS[name];
-  const [draft, setDraft] = React.useState(String(value));
+  const [draft, setDraft] = React.useState(null);
   const [invalid, setInvalid] = React.useState(false);
   const errorId = React.useId();
-  React.useEffect(() => {
-    setDraft(String(value));
-    setInvalid(false);
-  }, [value]);
   const commit = (input) => {
+    if (draft === null) return;
     if (!input.validity.valid) {
       setInvalid(true);
       return;
     }
-    setDraft(String(input.valueAsNumber));
-    setInvalid(false);
     setSamplingSetting(name, input.valueAsNumber);
+    setDraft(null);
+    setInvalid(false);
   };
   return /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-sampling-field" }, /* @__PURE__ */ React.createElement("label", null, /* @__PURE__ */ React.createElement("span", null, label), /* @__PURE__ */ React.createElement(
     "input",
@@ -1398,7 +1478,7 @@ function SamplingField({ name, label, unit, value }) {
       max,
       step: "1",
       required: true,
-      value: draft,
+      value: draft ?? String(value),
       "aria-invalid": invalid,
       "aria-describedby": invalid ? errorId : void 0,
       onChange: (event) => {
@@ -1426,7 +1506,7 @@ function ThreadViewerTab() {
     () => heapHistoryWithin(heapHistory, sampling.historyMinutes),
     [heapHistory, sampling.historyMinutes]
   );
-  const settingsControl = /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-sampling" }, /* @__PURE__ */ React.createElement(SamplingField, { name: "intervalSeconds", label: "Sample every", unit: "s", value: sampling.intervalSeconds }), /* @__PURE__ */ React.createElement(SamplingField, { name: "historyMinutes", label: "Chart window", unit: "min", value: sampling.historyMinutes }));
+  const settingsControl = /* @__PURE__ */ React.createElement("div", { key: samplingUserId(), className: "thread-viewer-sampling" }, /* @__PURE__ */ React.createElement(SamplingField, { name: "intervalSeconds", label: "Sample every", unit: "s", value: sampling.intervalSeconds }), /* @__PURE__ */ React.createElement(SamplingField, { name: "historyMinutes", label: "Chart window", unit: "min", value: sampling.historyMinutes }));
   const setFilter = (key, value) => {
     store.filters = { ...store.filters, [key]: value };
     emit();
@@ -1555,7 +1635,7 @@ function ThreadViewerTab() {
     },
     /* @__PURE__ */ React.createElement("option", { value: "" }, "All Associations"),
     associations.map((kind) => /* @__PURE__ */ React.createElement("option", { key: kind, value: kind }, associationLabel(kind)))
-  ), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn btn-sm", onClick: clearFilters }, "Clear Filters"), /* @__PURE__ */ React.createElement("span", { className: "flex-1" }), snapshot && snapshot.deadlockDetected && /* @__PURE__ */ React.createElement("span", { className: "text-err font-bold" }, "DEADLOCK DETECTED"), /* @__PURE__ */ React.createElement("span", { role: "status", className: "thread-viewer-status " + (error && monitoring ? "text-err" : "text-text-faint") }, status)), /* @__PURE__ */ React.createElement(
+  ), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn btn-sm", onClick: clearFilters }, "Clear Filters")), /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-diagnostics" }, snapshot && snapshot.deadlockDetected && /* @__PURE__ */ React.createElement("span", { role: "alert", className: "text-err font-bold" }, "DEADLOCK DETECTED"), /* @__PURE__ */ React.createElement("span", { role: "status", className: "thread-viewer-status " + (error && monitoring ? "text-err" : "text-text-faint") }, status)), /* @__PURE__ */ React.createElement(
     HeapMemory,
     {
       snapshot,

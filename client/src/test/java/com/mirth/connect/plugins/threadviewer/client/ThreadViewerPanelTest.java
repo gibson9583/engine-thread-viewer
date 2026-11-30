@@ -7,6 +7,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.awt.Dimension;
 import java.awt.Point;
+import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -136,13 +137,13 @@ class ThreadViewerPanelTest {
             update(panel, first);
             assertEquals("JVM heap   128.0 MiB used / 1.0 GiB max   |   256.0 MiB committed", heapLabel.getText());
             assertTrue(trend.isVisible());
-            assertNull(table.getValueAt(0, allocated));
+            assertEquals("—", ((JLabel) table.prepareRenderer(table.getCellRenderer(0, allocated), 0, allocated)).getText());
 
             var firstLater = thread(1, "channel", "Channel");
             firstLater.setAllocatedBytes(6 * mb);
             var secondLater = thread(2, "channel", "Channel");
             secondLater.setAllocatedBytes(32 * mb);
-            var next = snapshot(firstLater, secondLater);
+            var next = snapshot(firstLater, secondLater, thread(3, "channel", "Channel"));
             next.setJvmStartTimeMillis(100L);
             next.setSampleUptimeMillis(3_500L);
             next.setHeapUsedBytes(130 * mib);
@@ -159,12 +160,119 @@ class ThreadViewerPanelTest {
             assertEquals("Thread 2", table.getValueAt(0, 0));
             assertEquals(12.0, table.getValueAt(0, allocated));
             assertEquals(2.0, table.getValueAt(1, allocated));
+            assertEquals("Thread 3", table.getValueAt(2, 0));
+
+            table.getRowSorter().toggleSortOrder(table.convertColumnIndexToModel(allocated));
+            assertEquals(2.0, table.getValueAt(0, allocated));
+            assertEquals(12.0, table.getValueAt(1, allocated));
+            assertEquals("Thread 3", table.getValueAt(2, 0));
 
             update(panel, snapshot(thread(1, "channel", "Channel")));
             assertEquals("JVM heap unavailable", heapLabel.getText());
             assertFalse(trend.isVisible());
-            assertNull(table.getValueAt(0, allocated));
+            assertEquals("—", ((JLabel) table.prepareRenderer(table.getCellRenderer(0, allocated), 0, allocated)).getText());
         });
+    }
+
+    @Test
+    void allocationRendererDistinguishesLowActivityFromAnIdleThread() throws Exception {
+        onEdt(() -> {
+            ThreadViewerPanel panel = new ThreadViewerPanel();
+            JTable table = field(panel, "table", JTable.class);
+            int column = table.getColumnModel().getColumnIndex("Allocation rate (MB/s)");
+            var renderer = table.getColumnModel().getColumn(column).getCellRenderer();
+            java.util.function.Function<Double, String> render = rate -> ((JLabel) renderer
+                    .getTableCellRendererComponent(table, rate, false, false, 0, column)).getText();
+
+            assertEquals("—", render.apply(null));
+            assertEquals("—", render.apply(Double.NaN));
+            assertEquals("0.00", render.apply(0.0));
+            assertEquals("<0.01", render.apply(0.000821));
+            assertEquals("<0.01", render.apply(0.0099));
+            assertEquals("0.01", render.apply(0.01));
+        });
+    }
+
+    @Test
+    void restartHidesRetainedMemoryUntilACaptureSucceeds() throws Exception {
+        var firstRead = new CountDownLatch(1);
+        var allowFailure = new CountDownLatch(1);
+        var errorDisplayed = new CountDownLatch(1);
+        var freshCapture = new CountDownLatch(1);
+        var reads = new AtomicInteger();
+        var panelRef = new AtomicReference<ThreadViewerPanel>();
+        ThreadSnapshot next = memorySample(5_000L, 9_000_000L);
+        var api = new ThreadViewerPanel.SnapshotApi() {
+            @Override public void activate() {}
+            @Override public void deactivate() {}
+            @Override public ThreadSnapshot fetchSnapshot() throws Exception {
+                if (reads.incrementAndGet() == 1) {
+                    firstRead.countDown();
+                    assertTrue(allowFailure.await(3, TimeUnit.SECONDS));
+                    throw new IOException("Unavailable");
+                }
+                return next;
+            }
+        };
+        try {
+            onEdt(() -> {
+                var panel = new ThreadViewerPanel(api);
+                panelRef.set(panel);
+                update(panel, memorySample(1_000L, 1_000_000L));
+                update(panel, memorySample(2_000L, 3_000_000L));
+                var table = field(panel, "table", JTable.class);
+                table.setRowSelectionInterval(0, 0);
+                var lastSnapshot = field(panel, "lastSnapshot", AtomicReference.class);
+                table.getModel().addTableModelListener(event -> {
+                    if (lastSnapshot.get() == next) freshCapture.countDown();
+                });
+                field(panel, "statusLabel", JLabel.class).addPropertyChangeListener("text", event -> {
+                    if ("Error: Unavailable".equals(event.getNewValue())) errorDisplayed.countDown();
+                });
+                assertMemoryDisplay(panel, "2.00", true);
+                panel.activateMonitoring();
+                assertMemoryDisplay(panel, "—", false);
+            });
+            assertTrue(firstRead.await(3, TimeUnit.SECONDS));
+            onEdt(() -> assertMemoryDisplay(panelRef.get(), "—", false));
+            allowFailure.countDown();
+            assertTrue(errorDisplayed.await(3, TimeUnit.SECONDS));
+            onEdt(() -> {
+                var panel = panelRef.get();
+                assertMemoryDisplay(panel, "—", false);
+                panel.deactivateMonitoring();
+                assertMemoryDisplay(panel, "2.00", true);
+                panel.activateMonitoring();
+            });
+            assertTrue(freshCapture.await(3, TimeUnit.SECONDS));
+            onEdt(() -> assertMemoryDisplay(panelRef.get(), "—", true));
+        } finally {
+            allowFailure.countDown();
+            if (panelRef.get() != null) onEdt(panelRef.get()::deactivateMonitoring);
+        }
+    }
+
+    private static ThreadSnapshot memorySample(long uptime, long bytes) {
+        var worker = thread(1, "channel", "Channel");
+        worker.setAllocatedBytes(bytes);
+        var sample = snapshot(worker);
+        sample.setJvmStartTimeMillis(100L);
+        sample.setSampleUptimeMillis(uptime);
+        sample.setHeapUsedBytes(16L * 1024 * 1024);
+        return sample;
+    }
+
+    private static void assertMemoryDisplay(ThreadViewerPanel panel, String expectedRate, boolean showHeap) throws Exception {
+        var table = field(panel, "table", JTable.class);
+        int column = table.getColumnModel().getColumnIndex("Allocation rate (MB/s)");
+        var value = (JLabel) table.prepareRenderer(table.getCellRenderer(0, column), 0, column);
+        assertEquals(expectedRate, value.getText());
+        assertEquals(showHeap, field(panel, "heapTrend", HeapTrend.class).isVisible());
+        var heap = field(panel, "heapLabel", JLabel.class).getText();
+        if (showHeap) assertTrue(heap.contains("16.0 MiB used"));
+        else assertEquals("JVM heap —", heap);
+        assertEquals(0, table.getSelectedRow());
+        assertTrue(field(panel, "exportBtn", JButton.class).isEnabled());
     }
 
     @Test
