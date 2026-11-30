@@ -2,7 +2,555 @@
 import { platform } from "@oie/web-shell";
 
 // web/tv-css.generated.js
-var TV_CSS = '/*! tailwindcss v4.3.2 | MIT License | https://tailwindcss.com */\n@layer properties;\n@layer theme, utilities;\n@layer theme {\n  :root, :host {\n    --font-mono: var(--font-mono);\n    --spacing: 0.25rem;\n    --font-weight-semibold: 600;\n    --font-weight-bold: 700;\n  }\n}\n@layer utilities {\n  .invisible {\n    visibility: hidden;\n  }\n  .visible {\n    visibility: visible;\n  }\n  .sticky {\n    position: sticky;\n  }\n  .top-0 {\n    top: 0;\n  }\n  .m-0 {\n    margin: 0;\n  }\n  .mt-1 {\n    margin-top: var(--spacing);\n  }\n  .flex {\n    display: flex;\n  }\n  .hidden {\n    display: none;\n  }\n  .table {\n    display: table;\n  }\n  .h-full {\n    height: 100%;\n  }\n  .max-h-\\[55vh\\] {\n    max-height: 55vh;\n  }\n  .min-h-0 {\n    min-height: 0;\n  }\n  .w-full {\n    width: 100%;\n  }\n  .max-w-0 {\n    max-width: 0;\n  }\n  .min-w-0 {\n    min-width: 0;\n  }\n  .flex-1 {\n    flex: 1;\n  }\n  .flex-none {\n    flex: none;\n  }\n  .table-fixed {\n    table-layout: fixed;\n  }\n  .transform {\n    transform: var(--tw-rotate-x,) var(--tw-rotate-y,) var(--tw-rotate-z,) var(--tw-skew-x,) var(--tw-skew-y,);\n  }\n  .cursor-pointer {\n    cursor: pointer;\n  }\n  .flex-col {\n    flex-direction: column;\n  }\n  .flex-wrap {\n    flex-wrap: wrap;\n  }\n  .items-center {\n    align-items: center;\n  }\n  .gap-1 {\n    gap: var(--spacing);\n  }\n  .gap-2 {\n    gap: calc(var(--spacing) * 2);\n  }\n  .truncate {\n    overflow: hidden;\n    text-overflow: ellipsis;\n    white-space: nowrap;\n  }\n  .overflow-auto {\n    overflow: auto;\n  }\n  .overflow-x-hidden {\n    overflow-x: hidden;\n  }\n  .overflow-y-auto {\n    overflow-y: auto;\n  }\n  .rounded-\\[4px\\] {\n    border-radius: 4px;\n  }\n  .border {\n    border-style: var(--tw-border-style);\n    border-width: 1px;\n  }\n  .border-b {\n    border-bottom-style: var(--tw-border-style);\n    border-bottom-width: 1px;\n  }\n  .border-\\[var\\(--bg3\\)\\] {\n    border-color: var(--bg3);\n  }\n  .bg-bg0 {\n    background-color: var(--bg0);\n  }\n  .bg-bg1 {\n    background-color: var(--bg1);\n  }\n  .p-2 {\n    padding: calc(var(--spacing) * 2);\n  }\n  .p-3 {\n    padding: calc(var(--spacing) * 3);\n  }\n  .px-1 {\n    padding-inline: var(--spacing);\n  }\n  .px-2 {\n    padding-inline: calc(var(--spacing) * 2);\n  }\n  .py-0 {\n    padding-block: 0;\n  }\n  .text-left {\n    text-align: left;\n  }\n  .text-right {\n    text-align: right;\n  }\n  .text-\\[12px\\] {\n    font-size: 12px;\n  }\n  .font-\\[650\\] {\n    --tw-font-weight: 650;\n    font-weight: 650;\n  }\n  .font-bold {\n    --tw-font-weight: var(--font-weight-bold);\n    font-weight: var(--font-weight-bold);\n  }\n  .font-semibold {\n    --tw-font-weight: var(--font-weight-semibold);\n    font-weight: var(--font-weight-semibold);\n  }\n  .\\[word-break\\:break-word\\] {\n    word-break: break-word;\n  }\n  .whitespace-nowrap {\n    white-space: nowrap;\n  }\n  .whitespace-pre-wrap {\n    white-space: pre-wrap;\n  }\n  .text-err {\n    color: var(--err);\n  }\n  .text-text {\n    color: var(--text);\n  }\n  .text-text-faint {\n    color: var(--text-faint);\n  }\n  .outline {\n    outline-style: var(--tw-outline-style);\n    outline-width: 1px;\n  }\n  .filter {\n    filter: var(--tw-blur,) var(--tw-brightness,) var(--tw-contrast,) var(--tw-grayscale,) var(--tw-hue-rotate,) var(--tw-invert,) var(--tw-saturate,) var(--tw-sepia,) var(--tw-drop-shadow,);\n  }\n  .select-none {\n    -webkit-user-select: none;\n    user-select: none;\n  }\n}\n.thread-viewer-panel .thread-viewer-toolbar {\n  flex: none;\n  gap: 6px;\n  padding: 6px 8px;\n  background: var(--bg2);\n  font-size: 11px;\n}\n.thread-viewer-toolbar select {\n  width: auto;\n  max-width: min(240px, 100%);\n  min-width: 0;\n  height: 31px;\n  padding-top: 0;\n  padding-bottom: 0;\n}\n.thread-viewer-toolbar input.thread-viewer-search {\n  width: 180px;\n  max-width: 100%;\n  min-width: 0;\n  height: 31px;\n}\n.thread-viewer-toolbar .thread-viewer-status {\n  min-width: 0;\n  overflow-wrap: anywhere;\n}\n.thread-viewer .thread-viewer-sort {\n  appearance: none;\n  display: flex;\n  align-items: center;\n  width: 100%;\n  min-width: 0;\n  padding: 0;\n  border: 0;\n  background: none;\n  color: inherit;\n  font: inherit;\n  letter-spacing: inherit;\n  text-transform: inherit;\n  text-align: left;\n  white-space: nowrap;\n  cursor: pointer;\n}\n.thread-viewer .thread-viewer-sort:focus-visible {\n  outline: 2px solid var(--accent);\n  outline-offset: -2px;\n  border-radius: 2px;\n}\n@property --tw-rotate-x {\n  syntax: "*";\n  inherits: false;\n}\n@property --tw-rotate-y {\n  syntax: "*";\n  inherits: false;\n}\n@property --tw-rotate-z {\n  syntax: "*";\n  inherits: false;\n}\n@property --tw-skew-x {\n  syntax: "*";\n  inherits: false;\n}\n@property --tw-skew-y {\n  syntax: "*";\n  inherits: false;\n}\n@property --tw-border-style {\n  syntax: "*";\n  inherits: false;\n  initial-value: solid;\n}\n@property --tw-font-weight {\n  syntax: "*";\n  inherits: false;\n}\n@property --tw-outline-style {\n  syntax: "*";\n  inherits: false;\n  initial-value: solid;\n}\n@property --tw-blur {\n  syntax: "*";\n  inherits: false;\n}\n@property --tw-brightness {\n  syntax: "*";\n  inherits: false;\n}\n@property --tw-contrast {\n  syntax: "*";\n  inherits: false;\n}\n@property --tw-grayscale {\n  syntax: "*";\n  inherits: false;\n}\n@property --tw-hue-rotate {\n  syntax: "*";\n  inherits: false;\n}\n@property --tw-invert {\n  syntax: "*";\n  inherits: false;\n}\n@property --tw-opacity {\n  syntax: "*";\n  inherits: false;\n}\n@property --tw-saturate {\n  syntax: "*";\n  inherits: false;\n}\n@property --tw-sepia {\n  syntax: "*";\n  inherits: false;\n}\n@property --tw-drop-shadow {\n  syntax: "*";\n  inherits: false;\n}\n@property --tw-drop-shadow-color {\n  syntax: "*";\n  inherits: false;\n}\n@property --tw-drop-shadow-alpha {\n  syntax: "<percentage>";\n  inherits: false;\n  initial-value: 100%;\n}\n@property --tw-drop-shadow-size {\n  syntax: "*";\n  inherits: false;\n}\n@layer properties {\n  @supports ((-webkit-hyphens: none) and (not (margin-trim: inline))) or ((-moz-orient: inline) and (not (color:rgb(from red r g b)))) {\n    *, ::before, ::after, ::backdrop {\n      --tw-rotate-x: initial;\n      --tw-rotate-y: initial;\n      --tw-rotate-z: initial;\n      --tw-skew-x: initial;\n      --tw-skew-y: initial;\n      --tw-border-style: solid;\n      --tw-font-weight: initial;\n      --tw-outline-style: solid;\n      --tw-blur: initial;\n      --tw-brightness: initial;\n      --tw-contrast: initial;\n      --tw-grayscale: initial;\n      --tw-hue-rotate: initial;\n      --tw-invert: initial;\n      --tw-opacity: initial;\n      --tw-saturate: initial;\n      --tw-sepia: initial;\n      --tw-drop-shadow: initial;\n      --tw-drop-shadow-color: initial;\n      --tw-drop-shadow-alpha: 100%;\n      --tw-drop-shadow-size: initial;\n    }\n  }\n}\n';
+var TV_CSS = `/*! tailwindcss v4.3.2 | MIT License | https://tailwindcss.com */
+@layer properties;
+@layer theme, utilities;
+@layer theme {
+  :root, :host {
+    --font-mono: var(--font-mono);
+    --spacing: 0.25rem;
+    --font-weight-semibold: 600;
+    --font-weight-bold: 700;
+  }
+}
+@layer utilities {
+  .\\@container {
+    container-type: inline-size;
+  }
+  .invisible {
+    visibility: hidden;
+  }
+  .visible {
+    visibility: visible;
+  }
+  .sticky {
+    position: sticky;
+  }
+  .top-0 {
+    top: 0;
+  }
+  .container {
+    width: 100%;
+    @media (width >= 40rem) {
+      max-width: 40rem;
+    }
+    @media (width >= 48rem) {
+      max-width: 48rem;
+    }
+    @media (width >= 64rem) {
+      max-width: 64rem;
+    }
+    @media (width >= 80rem) {
+      max-width: 80rem;
+    }
+    @media (width >= 96rem) {
+      max-width: 96rem;
+    }
+  }
+  .m-0 {
+    margin: 0;
+  }
+  .mt-1 {
+    margin-top: var(--spacing);
+  }
+  .flex {
+    display: flex;
+  }
+  .hidden {
+    display: none;
+  }
+  .table {
+    display: table;
+  }
+  .h-full {
+    height: 100%;
+  }
+  .max-h-\\[55vh\\] {
+    max-height: 55vh;
+  }
+  .min-h-0 {
+    min-height: 0;
+  }
+  .w-full {
+    width: 100%;
+  }
+  .max-w-0 {
+    max-width: 0;
+  }
+  .min-w-0 {
+    min-width: 0;
+  }
+  .flex-1 {
+    flex: 1;
+  }
+  .flex-none {
+    flex: none;
+  }
+  .table-fixed {
+    table-layout: fixed;
+  }
+  .transform {
+    transform: var(--tw-rotate-x,) var(--tw-rotate-y,) var(--tw-rotate-z,) var(--tw-skew-x,) var(--tw-skew-y,);
+  }
+  .cursor-pointer {
+    cursor: pointer;
+  }
+  .resize {
+    resize: both;
+  }
+  .flex-col {
+    flex-direction: column;
+  }
+  .flex-wrap {
+    flex-wrap: wrap;
+  }
+  .items-center {
+    align-items: center;
+  }
+  .gap-1 {
+    gap: var(--spacing);
+  }
+  .gap-2 {
+    gap: calc(var(--spacing) * 2);
+  }
+  .truncate {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .overflow-auto {
+    overflow: auto;
+  }
+  .overflow-x-hidden {
+    overflow-x: hidden;
+  }
+  .overflow-y-auto {
+    overflow-y: auto;
+  }
+  .rounded-\\[4px\\] {
+    border-radius: 4px;
+  }
+  .border {
+    border-style: var(--tw-border-style);
+    border-width: 1px;
+  }
+  .border-b {
+    border-bottom-style: var(--tw-border-style);
+    border-bottom-width: 1px;
+  }
+  .border-\\[var\\(--bg3\\)\\] {
+    border-color: var(--bg3);
+  }
+  .bg-bg0 {
+    background-color: var(--bg0);
+  }
+  .bg-bg1 {
+    background-color: var(--bg1);
+  }
+  .p-2 {
+    padding: calc(var(--spacing) * 2);
+  }
+  .p-3 {
+    padding: calc(var(--spacing) * 3);
+  }
+  .px-1 {
+    padding-inline: var(--spacing);
+  }
+  .px-2 {
+    padding-inline: calc(var(--spacing) * 2);
+  }
+  .py-0 {
+    padding-block: 0;
+  }
+  .text-left {
+    text-align: left;
+  }
+  .text-right {
+    text-align: right;
+  }
+  .text-\\[12px\\] {
+    font-size: 12px;
+  }
+  .font-\\[650\\] {
+    --tw-font-weight: 650;
+    font-weight: 650;
+  }
+  .font-bold {
+    --tw-font-weight: var(--font-weight-bold);
+    font-weight: var(--font-weight-bold);
+  }
+  .font-semibold {
+    --tw-font-weight: var(--font-weight-semibold);
+    font-weight: var(--font-weight-semibold);
+  }
+  .\\[word-break\\:break-word\\] {
+    word-break: break-word;
+  }
+  .whitespace-nowrap {
+    white-space: nowrap;
+  }
+  .whitespace-pre-wrap {
+    white-space: pre-wrap;
+  }
+  .text-err {
+    color: var(--err);
+  }
+  .text-text {
+    color: var(--text);
+  }
+  .text-text-dim {
+    color: var(--text-dim);
+  }
+  .text-text-faint {
+    color: var(--text-faint);
+  }
+  .outline {
+    outline-style: var(--tw-outline-style);
+    outline-width: 1px;
+  }
+  .filter {
+    filter: var(--tw-blur,) var(--tw-brightness,) var(--tw-contrast,) var(--tw-grayscale,) var(--tw-hue-rotate,) var(--tw-invert,) var(--tw-saturate,) var(--tw-sepia,) var(--tw-drop-shadow,);
+  }
+  .select-none {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+.thread-viewer-panel .thread-viewer-toolbar {
+  flex: none;
+  gap: 6px;
+  padding: 6px 8px;
+  padding-inline-start: 13px;
+  background: var(--bg2);
+  font-size: 11px;
+}
+.thread-viewer-panel .thread-viewer-toolbar > .sep {
+  margin-inline-start: 0;
+}
+.thread-viewer-toolbar select {
+  width: auto;
+  max-width: min(240px, 100%);
+  min-width: 0;
+  height: 31px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+.thread-viewer-toolbar input.thread-viewer-search {
+  width: 180px;
+  max-width: 100%;
+  min-width: 0;
+  height: 31px;
+}
+.thread-viewer-toolbar .thread-viewer-status {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.thread-viewer tbody td {
+  line-height: 19px;
+}
+.thread-viewer .thread-viewer-sort {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.thread-viewer .thread-viewer-sort:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 2px;
+}
+.thread-viewer-panel .thread-viewer-heap {
+  container: thread-viewer-heap / inline-size;
+  flex: none;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg1);
+  color: var(--text-dim);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.thread-viewer-heap + .thread-viewer-table-viewport {
+  min-block-size: 5rem;
+}
+.thread-viewer-heap-header, .thread-viewer-heap-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+.thread-viewer-heap-header {
+  min-block-size: 34px;
+  padding: 4px 8px;
+}
+.thread-viewer-heap-summary strong {
+  color: var(--text);
+}
+.thread-viewer-heap-controls {
+  min-inline-size: 0;
+  margin-inline-start: auto;
+}
+.thread-viewer-sampling {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: end;
+  align-items: flex-start;
+  gap: 4px 10px;
+  margin: 0;
+}
+.thread-viewer-sampling-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.thread-viewer-sampling-field > label {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.thread-viewer-sampling-field input[type="number"] {
+  inline-size: 4.5rem;
+  min-inline-size: 0;
+  block-size: 25px;
+  padding: 3px 5px;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+.thread-viewer-sampling-field input[type="number"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.thread-viewer-sampling-field input[type="number"][aria-invalid="true"] {
+  border-color: var(--err);
+}
+.thread-viewer-sampling-error {
+  color: var(--err);
+}
+.thread-viewer-heap-history {
+  margin: 0;
+  padding: 2px 8px 6px;
+}
+.thread-viewer-heap-plot {
+  display: flex;
+  gap: 8px;
+}
+.thread-viewer-heap-scale {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  justify-content: space-between;
+  text-align: end;
+}
+.thread-viewer-heap-series {
+  position: relative;
+  flex: 1 1 0;
+  min-inline-size: 0;
+  border-block: 1px solid var(--line);
+}
+.thread-viewer-heap-chart {
+  display: block;
+  inline-size: 100%;
+  block-size: 76px;
+}
+.thread-viewer-heap-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding-inline: 6px;
+  text-align: center;
+}
+.thread-viewer-heap-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  margin-top: 4px;
+}
+.thread-viewer-heap-used::before, .thread-viewer-heap-committed::before {
+  content: '';
+  display: inline-block;
+  width: 14px;
+  margin-inline-end: 5px;
+  vertical-align: middle;
+}
+.thread-viewer-heap-used::before {
+  border-top: 2px solid var(--accent);
+}
+.thread-viewer-heap-committed::before {
+  border-top: 2px dashed var(--text-dim);
+}
+@container thread-viewer-heap (max-width: 42rem) {
+  .thread-viewer-heap-controls {
+    flex-basis: 100%;
+    margin-inline-start: 0;
+  }
+  .thread-viewer-sampling {
+    justify-content: start;
+  }
+  .thread-viewer-heap-chart {
+    block-size: 60px;
+  }
+}
+@property --tw-rotate-x {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-rotate-y {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-rotate-z {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-skew-x {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-skew-y {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-border-style {
+  syntax: "*";
+  inherits: false;
+  initial-value: solid;
+}
+@property --tw-font-weight {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-outline-style {
+  syntax: "*";
+  inherits: false;
+  initial-value: solid;
+}
+@property --tw-blur {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-brightness {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-contrast {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-grayscale {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-hue-rotate {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-invert {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-opacity {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-saturate {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-sepia {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-drop-shadow {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-drop-shadow-color {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-drop-shadow-alpha {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 100%;
+}
+@property --tw-drop-shadow-size {
+  syntax: "*";
+  inherits: false;
+}
+@layer properties {
+  @supports ((-webkit-hyphens: none) and (not (margin-trim: inline))) or ((-moz-orient: inline) and (not (color:rgb(from red r g b)))) {
+    *, ::before, ::after, ::backdrop {
+      --tw-rotate-x: initial;
+      --tw-rotate-y: initial;
+      --tw-rotate-z: initial;
+      --tw-skew-x: initial;
+      --tw-skew-y: initial;
+      --tw-border-style: solid;
+      --tw-font-weight: initial;
+      --tw-outline-style: solid;
+      --tw-blur: initial;
+      --tw-brightness: initial;
+      --tw-contrast: initial;
+      --tw-grayscale: initial;
+      --tw-hue-rotate: initial;
+      --tw-invert: initial;
+      --tw-opacity: initial;
+      --tw-saturate: initial;
+      --tw-sepia: initial;
+      --tw-drop-shadow: initial;
+      --tw-drop-shadow-color: initial;
+      --tw-drop-shadow-alpha: 100%;
+      --tw-drop-shadow-size: initial;
+    }
+  }
+}
+`;
+
+// web/sampling-settings.js
+var SAMPLING_FIELDS = {
+  intervalSeconds: { defaultValue: 5, min: 1, max: 60 },
+  historyMinutes: { defaultValue: 5, min: 1, max: 30 }
+};
+var DEFAULT_SAMPLING = {
+  intervalSeconds: SAMPLING_FIELDS.intervalSeconds.defaultValue,
+  historyMinutes: SAMPLING_FIELDS.historyMinutes.defaultValue
+};
+function isSamplingValue(field, value) {
+  return Number.isInteger(value) && value >= field.min && value <= field.max;
+}
+function samplingKey(serverId, userId) {
+  if (typeof serverId !== "string" || !serverId.trim() || !userId) return null;
+  return "thread-viewer.sampling:" + JSON.stringify([serverId.trim(), userId]);
+}
+function loadSamplingSettings(key) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key));
+    return Object.fromEntries(Object.entries(SAMPLING_FIELDS).map(([name, field]) => [
+      name,
+      isSamplingValue(field, saved?.[name]) ? saved[name] : field.defaultValue
+    ]));
+  } catch {
+    return DEFAULT_SAMPLING;
+  }
+}
+function saveSamplingSettings(key, settings) {
+  try {
+    localStorage.setItem(key, JSON.stringify(settings));
+  } catch {
+  }
+}
 
 // web/thread-model.js
 var CATEGORIES = [
@@ -41,6 +589,15 @@ var num = (value, fallback = 0) => {
 };
 var str = (value) => value === void 0 || value === null || value === "" ? null : String(value);
 var id = (value) => str(value)?.toLowerCase() ?? null;
+var BYTES_PER_MB = 1e6;
+var BYTES_PER_MIB = 1024 ** 2;
+var MAX_HEAP_HISTORY_MINUTES = SAMPLING_FIELDS.historyMinutes.max;
+var HEAP_HISTORY_LIMIT = MAX_HEAP_HISTORY_MINUTES * 60 / SAMPLING_FIELDS.intervalSeconds.min + 1;
+function nullableCounter(value) {
+  if (typeof value !== "number" && !(typeof value === "string" && /^\d+$/.test(value))) return null;
+  const counter = Number(value);
+  return Number.isSafeInteger(counter) && counter >= 0 ? counter : null;
+}
 function normalizeThread(t, asList) {
   if (!t || typeof t !== "object") return null;
   const cpuTimeNanos = num(t.cpuTimeNanos, -1);
@@ -55,6 +612,8 @@ function normalizeThread(t, asList) {
     cpuTimeNanos,
     userTimeNanos: num(t.userTimeNanos, -1),
     cpuMs: cpuTimeNanos >= 0 ? Math.floor(cpuTimeNanos / 1e6) : -1,
+    allocatedBytes: nullableCounter(t.allocatedBytes),
+    allocatedMBPerSecond: null,
     blockedCount: num(t.blockedCount),
     blockedTimeMs: num(t.blockedTimeMs, -1),
     waitedCount: num(t.waitedCount),
@@ -87,6 +646,11 @@ function decodeSnapshot(raw, asList) {
     daemonThreadCount: num(raw.daemonThreadCount),
     peakThreadCount: num(raw.peakThreadCount),
     deadlockDetected: asBool(raw.deadlockDetected),
+    heapUsedBytes: nullableCounter(raw.heapUsedBytes),
+    heapCommittedBytes: nullableCounter(raw.heapCommittedBytes),
+    heapMaxBytes: nullableCounter(raw.heapMaxBytes),
+    jvmStartTimeMillis: nullableCounter(raw.jvmStartTimeMillis),
+    sampleUptimeMillis: nullableCounter(raw.sampleUptimeMillis),
     threads: asList(raw.threads, "threadInfo").map((t) => normalizeThread(t, asList)).filter((t) => t && t.name),
     channels: asList(raw.channels, "channelInfo").filter((c) => c && c.id).map((c) => ({
       id: id(c.id),
@@ -96,6 +660,40 @@ function decodeSnapshot(raw, asList) {
     }))
   };
 }
+function addAllocationRates(snapshot, previous) {
+  if (!previous || snapshot.jvmStartTimeMillis === null || snapshot.jvmStartTimeMillis !== previous.jvmStartTimeMillis || snapshot.sampleUptimeMillis === null || previous.sampleUptimeMillis === null) return;
+  const elapsedSeconds = (snapshot.sampleUptimeMillis - previous.sampleUptimeMillis) / 1e3;
+  if (elapsedSeconds <= 0) return;
+  const previousBytes = new Map(previous.threads.map((t) => [t.threadId, t.allocatedBytes]));
+  for (const thread of snapshot.threads) {
+    const before = previousBytes.get(thread.threadId);
+    const after = thread.allocatedBytes;
+    if (thread.threadId > 0 && before != null && after !== null && after >= before) {
+      thread.allocatedMBPerSecond = (after - before) / BYTES_PER_MB / elapsedSeconds;
+    }
+  }
+}
+function appendHeapSample(history, snapshot) {
+  const { jvmStartTimeMillis, sampleUptimeMillis, heapUsedBytes, heapCommittedBytes } = snapshot;
+  if (jvmStartTimeMillis === null || sampleUptimeMillis === null) return [];
+  const last = history.at(-1);
+  if (last && (last.jvmStartTimeMillis !== jvmStartTimeMillis || last.sampleUptimeMillis > sampleUptimeMillis)) {
+    history = [];
+  } else if (last?.sampleUptimeMillis === sampleUptimeMillis) {
+    history = history.slice(0, -1);
+  }
+  const samples = [...history, { jvmStartTimeMillis, sampleUptimeMillis, heapUsedBytes, heapCommittedBytes }];
+  return heapHistoryWithin(samples, MAX_HEAP_HISTORY_MINUTES).slice(-HEAP_HISTORY_LIMIT);
+}
+function heapHistoryWithin(history, minutes) {
+  if (!history.length) return history;
+  const cutoff = history.at(-1).sampleUptimeMillis - minutes * 6e4;
+  const first = history.findIndex((point) => point.sampleUptimeMillis >= cutoff);
+  return first > 0 ? history.slice(first) : history;
+}
+var heapNumber = new Intl.NumberFormat(void 0, { maximumFractionDigits: 1 });
+var formatHeapBytes = (bytes) => bytes === null ? "Unavailable" : `${heapNumber.format(bytes / BYTES_PER_MIB)} MiB`;
+var formatAllocationRate = (rate) => rate === null ? "\u2014" : rate > 0 && rate < 0.01 ? "<0.01" : rate.toFixed(2);
 function channelOptions(snapshot, selectedId = "") {
   const byId = new Map((snapshot?.channels || []).map((c) => [c.id, { ...c }]));
   for (const t of snapshot?.threads || []) {
@@ -195,7 +793,6 @@ var React = platform.React;
 var api = platform.api;
 var { h, modal, toast, downloadFile, fmtDate } = platform.ui;
 var EXT = "/extensions/threadviewer";
-var POLL_MS = 5e3;
 var STYLE_ID = "thread-viewer-style";
 var STATES = ["RUNNABLE", "WAITING", "TIMED_WAITING", "BLOCKED", "NEW", "TERMINATED"];
 var notInstalled = (e) => e && (e.status === 404 || e.status === 501);
@@ -210,6 +807,13 @@ var store = {
   starting: false,
   snapshot: null,
   // last normalized snapshot — retained after Stop
+  allocationBaseline: null,
+  heapHistory: [],
+  sampling: DEFAULT_SAMPLING,
+  samplingKey: null,
+  samplingLookup: null,
+  pendingSamplingSettings: {},
+  samplingGeneration: 0,
   error: null,
   // last fetch error message
   notInstalledStatus: null,
@@ -269,7 +873,68 @@ function clearPoll() {
 }
 function armPoll() {
   clearPoll();
-  store.timer = setTimeout(fetchSnapshot, POLL_MS);
+  store.timer = setTimeout(fetchSnapshot, store.sampling.intervalSeconds * 1e3);
+}
+function samplingUserId() {
+  const id2 = platform.store?.getState?.("user")?.id;
+  return id2 != null && id2 !== "" ? String(id2) : null;
+}
+function applySamplingSettings(settings) {
+  const intervalChanged = store.sampling.intervalSeconds !== settings.intervalSeconds;
+  store.sampling = settings;
+  if (intervalChanged && store.monitoring && !store.fetching) armPoll();
+  emit();
+}
+function syncSamplingSettings() {
+  const userId = samplingUserId();
+  if (!userId || store.samplingKey || store.samplingLookup) return store.samplingLookup;
+  const lookup = Promise.resolve().then(() => api.server?.id ? api.server.id() : api.get("/server/id", null, { raw: true })).then((serverId) => {
+    if (store.samplingLookup !== lookup || samplingUserId() !== userId) return;
+    const key = samplingKey(serverId, userId);
+    if (!key) return;
+    const settings = { ...loadSamplingSettings(key), ...store.pendingSamplingSettings };
+    if (Object.keys(store.pendingSamplingSettings).length) saveSamplingSettings(key, settings);
+    store.pendingSamplingSettings = {};
+    store.samplingKey = key;
+    applySamplingSettings(settings);
+  }).catch(() => {
+  }).finally(() => {
+    if (store.samplingLookup === lookup) store.samplingLookup = null;
+  });
+  store.samplingLookup = lookup;
+  return lookup;
+}
+function setSamplingSetting(name, value) {
+  if (!isSamplingValue(SAMPLING_FIELDS[name], value) || store.sampling[name] === value) return;
+  const settings = { ...store.sampling, [name]: value };
+  if (store.samplingKey) {
+    saveSamplingSettings(store.samplingKey, settings);
+  } else {
+    store.pendingSamplingSettings[name] = value;
+    syncSamplingSettings();
+  }
+  applySamplingSettings(settings);
+}
+function invalidateSampleRequests() {
+  clearPoll();
+  store.fetching = false;
+  store.allocationBaseline = null;
+  return ++store.samplingGeneration;
+}
+function resetSession() {
+  invalidateSampleRequests();
+  store.monitoring = false;
+  store.starting = false;
+  store.synced = false;
+  store.snapshot = null;
+  store.heapHistory = [];
+  store.sampling = DEFAULT_SAMPLING;
+  store.samplingKey = null;
+  store.samplingLookup = null;
+  store.pendingSamplingSettings = {};
+  store.error = null;
+  store.notInstalledStatus = null;
+  emit();
 }
 async function fetchSnapshot() {
   clearPoll();
@@ -284,45 +949,65 @@ async function fetchSnapshot() {
     return;
   }
   store.fetching = true;
+  const generation = store.samplingGeneration;
   try {
-    const snapshot = normalizeSnapshot(await api.get(EXT + "/threads"));
-    if (snapshot) store.snapshot = snapshot;
+    const raw = await api.get(EXT + "/threads");
+    if (generation !== store.samplingGeneration) return;
+    const snapshot = normalizeSnapshot(raw);
+    if (!snapshot) throw new Error("The server returned an empty thread snapshot.");
+    addAllocationRates(snapshot, store.allocationBaseline);
+    store.heapHistory = appendHeapSample(store.heapHistory, snapshot);
+    store.allocationBaseline = snapshot;
+    store.snapshot = snapshot;
     store.error = null;
     store.notInstalledStatus = null;
   } catch (e) {
-    store.error = e.message;
-    if (notInstalled(e)) store.notInstalledStatus = e.status;
+    if (generation === store.samplingGeneration) {
+      store.error = e.message;
+      if (notInstalled(e)) {
+        store.notInstalledStatus = e.status;
+        store.allocationBaseline = null;
+      }
+    }
   } finally {
-    store.fetching = false;
-    if (store.monitoring) armPoll();
-    emit();
+    if (generation === store.samplingGeneration) {
+      store.fetching = false;
+      if (store.monitoring) armPoll();
+      emit();
+    }
   }
 }
 async function startMonitoring() {
   if (store.monitoring || store.starting) return;
+  const generation = invalidateSampleRequests();
   store.starting = true;
   emit();
   try {
     await api.post(EXT + "/activate");
+    if (generation !== store.samplingGeneration) return;
     store.monitoring = true;
+    store.heapHistory = [];
     store.error = null;
     store.notInstalledStatus = null;
     fetchSnapshot();
   } catch (e) {
+    if (generation !== store.samplingGeneration) return;
     if (notInstalled(e)) {
       store.notInstalledStatus = e.status;
     } else {
       toast("Failed to activate thread monitoring: " + e.message, "error");
     }
   } finally {
-    store.starting = false;
-    emit();
+    if (generation === store.samplingGeneration) {
+      store.starting = false;
+      emit();
+    }
   }
 }
 function stopMonitoring() {
   if (!store.monitoring) return;
   store.monitoring = false;
-  clearPoll();
+  invalidateSampleRequests();
   emit();
   api.post(EXT + "/deactivate").catch(() => {
   });
@@ -330,13 +1015,15 @@ function stopMonitoring() {
 async function syncWithServer() {
   if (store.synced) return;
   store.synced = true;
+  const generation = store.samplingGeneration;
   try {
-    if (asBool(await api.get(EXT + "/active"))) {
+    const active = asBool(await api.get(EXT + "/active"));
+    if (active && generation === store.samplingGeneration) {
       store.monitoring = true;
       fetchSnapshot();
     }
   } catch (e) {
-    if (notInstalled(e)) {
+    if (generation === store.samplingGeneration && notInstalled(e)) {
       store.notInstalledStatus = e.status;
       emit();
     }
@@ -352,6 +1039,8 @@ function filteredThreads() {
   rows = rows.slice().sort((a, b) => {
     const va = col.get(a);
     const vb = col.get(b);
+    if (va === null) return vb === null ? 0 : 1;
+    if (vb === null) return -1;
     const cmp = col.num ? Number(va) - Number(vb) : String(va ?? "").localeCompare(String(vb ?? ""));
     return sign * cmp;
   });
@@ -527,6 +1216,101 @@ function exportThreadDump() {
     "text/plain"
   );
 }
+function HeapTrend({ history, maxBytes, sampleCount, emptyText }) {
+  const canvasRef = React.useRef(null);
+  const start = history[0]?.sampleUptimeMillis ?? 0;
+  const elapsed = (history.at(-1)?.sampleUptimeMillis ?? start) - start;
+  const scaleMax = Math.max(
+    maxBytes ?? 0,
+    ...history.flatMap((point) => [point.heapUsedBytes ?? 0, point.heapCommittedBytes ?? 0])
+  );
+  React.useEffect(() => {
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext("2d");
+    if (!ctx) return;
+    const draw = () => {
+      const { width, height } = canvas.getBoundingClientRect();
+      if (width <= 0 || height <= 0) return;
+      const ratio = window.devicePixelRatio || 1;
+      const pixelWidth = Math.max(1, Math.round(width * ratio));
+      const pixelHeight = Math.max(1, Math.round(height * ratio));
+      if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+      if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+      ctx.setTransform(pixelWidth / width, 0, 0, pixelHeight / height, 0, 0);
+      const styles = getComputedStyle(canvas);
+      const padding = 4;
+      const plotWidth = Math.max(0, width - 2 * padding);
+      const plotHeight = Math.max(0, height - 2 * padding);
+      ctx.clearRect(0, 0, width, height);
+      ctx.lineWidth = 1.5;
+      for (const [field, token, dash] of [
+        ["heapCommittedBytes", "--text-dim", [5, 4]],
+        ["heapUsedBytes", "--accent", []]
+      ]) {
+        ctx.strokeStyle = ctx.fillStyle = styles.getPropertyValue(token).trim();
+        ctx.setLineDash(dash);
+        ctx.beginPath();
+        let connected = false;
+        const points = [];
+        for (const point of history) {
+          const value = point[field];
+          if (value === null) {
+            connected = false;
+            continue;
+          }
+          const progress = elapsed ? (point.sampleUptimeMillis - start) / elapsed : 1;
+          const x = padding + progress * plotWidth;
+          const y = height - padding - value / Math.max(1, scaleMax) * plotHeight;
+          if (connected) ctx.lineTo(x, y);
+          else ctx.moveTo(x, y);
+          points.push([x, y]);
+          connected = true;
+        }
+        ctx.stroke();
+        for (const [x, y] of points) {
+          ctx.beginPath();
+          ctx.arc(x, y, 1.75, 0, 2 * Math.PI);
+          ctx.fill();
+        }
+      }
+    };
+    draw();
+    const observer = new ResizeObserver(draw);
+    observer.observe(canvas);
+    window.addEventListener("resize", draw);
+    const unsubscribeTheme = platform.store?.subscribe?.("theme", draw);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", draw);
+      unsubscribeTheme?.();
+    };
+  }, [history, start, elapsed, scaleMax]);
+  const used = history.map((point) => point.heapUsedBytes).filter((value) => value !== null);
+  const seconds = Math.round(elapsed / 1e3);
+  const duration = seconds >= 60 ? `${Math.floor(seconds / 60)} min ${seconds % 60} s` : `${seconds || "<1"} s`;
+  const sampleLabel = sampleCount === 1 ? "1 sample" : `${sampleCount} samples over ${duration}`;
+  const usedRange = used.length ? `Used range ${formatHeapBytes(Math.min(...used))} to ${formatHeapBytes(Math.max(...used))}.` : "Used values unavailable.";
+  return /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-heap-history" }, /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-heap-plot" }, /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-heap-scale", "aria-hidden": "true" }, /* @__PURE__ */ React.createElement("span", null, sampleCount || maxBytes !== null ? formatHeapBytes(scaleMax) : "\u2014"), /* @__PURE__ */ React.createElement("span", null, "0 MiB")), /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-heap-series" }, /* @__PURE__ */ React.createElement(
+    "canvas",
+    {
+      ref: canvasRef,
+      role: sampleCount ? "img" : void 0,
+      "aria-hidden": sampleCount ? void 0 : true,
+      "aria-label": sampleCount ? `Heap used and committed, ${sampleLabel}. ${usedRange}` : void 0,
+      className: "thread-viewer-heap-chart"
+    }
+  ), !sampleCount && /* @__PURE__ */ React.createElement("span", { className: "thread-viewer-heap-empty" }, emptyText))), /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-heap-legend" }, /* @__PURE__ */ React.createElement("span", { className: "thread-viewer-heap-used" }, "Used"), /* @__PURE__ */ React.createElement("span", { className: "thread-viewer-heap-committed" }, "Committed"), sampleCount > 0 && /* @__PURE__ */ React.createElement("span", null, sampleCount === 1 ? sampleLabel : `${sampleCount} samples \xB7 ${duration}`)));
+}
+function HeapMemory({ snapshot, history, retained, settingsControl }) {
+  const { heapUsedBytes = null, heapCommittedBytes = null, heapMaxBytes = null } = snapshot ?? {};
+  const hasHeap = heapUsedBytes !== null || heapCommittedBytes !== null || heapMaxBytes !== null;
+  const sampleCount = history.filter((point) => point.heapUsedBytes !== null || point.heapCommittedBytes !== null).length;
+  const emptyText = snapshot && !hasHeap ? "Heap data unavailable." : "Waiting for a timed heap sample.";
+  return /* @__PURE__ */ React.createElement("section", { className: "thread-viewer-heap", "aria-label": "JVM heap" }, /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-heap-header" }, /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-heap-summary" }, /* @__PURE__ */ React.createElement("strong", null, "JVM heap"), hasHeap && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", null, heapUsedBytes === null ? "Used unavailable" : `${formatHeapBytes(heapUsedBytes)} used`, " / ", heapMaxBytes === null ? "max unavailable" : `${formatHeapBytes(heapMaxBytes)} max`), /* @__PURE__ */ React.createElement("span", null, heapCommittedBytes === null ? "Committed unavailable" : `${formatHeapBytes(heapCommittedBytes)} committed`)), retained && snapshot && (hasHeap || sampleCount > 0) && /* @__PURE__ */ React.createElement("span", null, "Last capture")), settingsControl && /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-heap-controls" }, settingsControl)), /* @__PURE__ */ React.createElement(HeapTrend, { history, maxBytes: heapMaxBytes, sampleCount, emptyText }));
+}
+function displayedAllocationRate(thread) {
+  return store.monitoring && store.snapshot !== store.allocationBaseline ? null : thread.allocatedMBPerSecond;
+}
 var COLUMNS = [
   { key: "name", label: "Thread Name", get: (t) => t.name, width: 320 },
   { key: "state", label: "State", get: (t) => t.state, width: 110 },
@@ -537,6 +1321,14 @@ var COLUMNS = [
     num: true,
     width: 140,
     title: "Lifetime thread CPU, including work for previous channels; an em dash means unavailable"
+  },
+  {
+    key: "allocation",
+    label: "Allocation rate (MB/s)",
+    get: displayedAllocationRate,
+    num: true,
+    width: 148,
+    title: "Average thread allocations since the previous capture, including objects that were later collected. An em dash means unavailable."
   },
   { key: "category", label: "Category", get: (t) => t.category, width: 140 },
   { key: "blocked", label: "Blocked", get: (t) => t.blockedCount, num: true, width: 70 },
@@ -567,27 +1359,74 @@ function ThreadRow({ t }) {
       },
       onDoubleClick: () => openThread(t.threadId)
     },
-    /* @__PURE__ */ React.createElement("td", { className: "truncate mono text-[12px]", title: t.name }, t.name),
-    /* @__PURE__ */ React.createElement("td", { className: "whitespace-nowrap font-[650] text-[12px]", style: color ? { color } : null }, t.state, t.deadlocked ? " \u26A0" : ""),
+    /* @__PURE__ */ React.createElement("td", { className: "truncate mono", title: t.name }, t.name),
+    /* @__PURE__ */ React.createElement("td", { title: t.state, className: "font-[650]", style: color ? { color } : null }, t.state, t.deadlocked ? " \u26A0" : ""),
     /* @__PURE__ */ React.createElement("td", { className: "num" }, t.cpuMs >= 0 ? t.cpuMs : "\u2014"),
-    /* @__PURE__ */ React.createElement("td", { className: "whitespace-nowrap text-[12px]" }, t.category),
+    /* @__PURE__ */ React.createElement("td", { className: "num" }, formatAllocationRate(displayedAllocationRate(t))),
+    /* @__PURE__ */ React.createElement("td", null, t.category),
     /* @__PURE__ */ React.createElement("td", { className: "num" }, t.blockedCount),
     /* @__PURE__ */ React.createElement("td", { className: "num" }, t.waitedCount),
-    /* @__PURE__ */ React.createElement("td", { className: "truncate text-[12px]", title: `${t.channelName || ""} [${t.channelId || "unassigned"}]${t.savedChannelName && t.savedChannelName !== t.channelName ? `; saved name: ${t.savedChannelName}` : ""}` }, t.channelName || t.channelId || ""),
-    /* @__PURE__ */ React.createElement("td", { className: "truncate text-[12px]", title: `${associationLabel(t.associationKind)}; ${t.resolutionStatus}${t.matchReason ? ": " + t.matchReason : ""}` }, associationLabel(t.associationKind)),
-    /* @__PURE__ */ React.createElement("td", { className: "truncate text-[12px]", title: t.role || "" }, t.role || ""),
-    /* @__PURE__ */ React.createElement("td", { className: "truncate text-[12px]", title: t.connectorName || "" }, t.connectorName || "")
+    /* @__PURE__ */ React.createElement("td", { className: "truncate", title: `${t.channelName || ""} [${t.channelId || "unassigned"}]${t.savedChannelName && t.savedChannelName !== t.channelName ? `; saved name: ${t.savedChannelName}` : ""}` }, t.channelName || t.channelId || ""),
+    /* @__PURE__ */ React.createElement("td", { className: "truncate", title: `${associationLabel(t.associationKind)}; ${t.resolutionStatus}${t.matchReason ? ": " + t.matchReason : ""}` }, associationLabel(t.associationKind)),
+    /* @__PURE__ */ React.createElement("td", { className: "truncate", title: t.role || "" }, t.role || ""),
+    /* @__PURE__ */ React.createElement("td", { className: "truncate", title: t.connectorName || "" }, t.connectorName || "")
   );
+}
+function SamplingField({ name, label, unit, value }) {
+  const { min, max } = SAMPLING_FIELDS[name];
+  const [draft, setDraft] = React.useState(String(value));
+  const [invalid, setInvalid] = React.useState(false);
+  const errorId = React.useId();
+  React.useEffect(() => {
+    setDraft(String(value));
+    setInvalid(false);
+  }, [value]);
+  const commit = (input) => {
+    if (!input.validity.valid) {
+      setInvalid(true);
+      return;
+    }
+    setDraft(String(input.valueAsNumber));
+    setInvalid(false);
+    setSamplingSetting(name, input.valueAsNumber);
+  };
+  return /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-sampling-field" }, /* @__PURE__ */ React.createElement("label", null, /* @__PURE__ */ React.createElement("span", null, label), /* @__PURE__ */ React.createElement(
+    "input",
+    {
+      type: "number",
+      min,
+      max,
+      step: "1",
+      required: true,
+      value: draft,
+      "aria-invalid": invalid,
+      "aria-describedby": invalid ? errorId : void 0,
+      onChange: (event) => {
+        setDraft(event.currentTarget.value);
+        if (event.currentTarget.validity.valid) setInvalid(false);
+      },
+      onBlur: (event) => commit(event.currentTarget),
+      onKeyDown: (event) => {
+        if (event.key === "Enter") commit(event.currentTarget);
+      }
+    }
+  ), /* @__PURE__ */ React.createElement("span", null, unit)), invalid && /* @__PURE__ */ React.createElement("span", { id: errorId, role: "status", className: "thread-viewer-sampling-error" }, "Enter a whole number from ", min, " to ", max, "."));
 }
 function ThreadViewerTab() {
   ensureStyle();
   const [, force] = React.useReducer((x) => x + 1, 0);
   React.useEffect(() => {
     store.listeners.add(force);
+    syncSamplingSettings();
     syncWithServer();
     return () => store.listeners.delete(force);
   }, []);
-  const { monitoring, starting, snapshot, error, notInstalledStatus, filters, sort } = store;
+  const { monitoring, starting, snapshot, error, notInstalledStatus, filters, sort, sampling, heapHistory } = store;
+  const visibleHeapHistory = React.useMemo(
+    () => heapHistoryWithin(heapHistory, sampling.historyMinutes),
+    [heapHistory, sampling.historyMinutes]
+  );
+  const settingsControl = /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-sampling" }, /* @__PURE__ */ React.createElement(SamplingField, { name: "intervalSeconds", label: "Sample every", unit: "s", value: sampling.intervalSeconds }), /* @__PURE__ */ React.createElement(SamplingField, { name: "historyMinutes", label: "Chart window", unit: "min", value: sampling.historyMinutes }));
   const setFilter = (key, value) => {
     store.filters = { ...store.filters, [key]: value };
     emit();
@@ -716,7 +1555,15 @@ function ThreadViewerTab() {
     },
     /* @__PURE__ */ React.createElement("option", { value: "" }, "All Associations"),
     associations.map((kind) => /* @__PURE__ */ React.createElement("option", { key: kind, value: kind }, associationLabel(kind)))
-  ), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn btn-sm", onClick: clearFilters }, "Clear Filters"), /* @__PURE__ */ React.createElement("span", { className: "flex-1" }), snapshot && snapshot.deadlockDetected && /* @__PURE__ */ React.createElement("span", { className: "text-err font-bold" }, "DEADLOCK DETECTED"), /* @__PURE__ */ React.createElement("span", { role: "status", className: "thread-viewer-status " + (error && monitoring ? "text-err" : "text-text-faint") }, status)), /* @__PURE__ */ React.createElement("div", { className: "flex-1 min-h-0 overflow-auto" }, /* @__PURE__ */ React.createElement(
+  ), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn btn-sm", onClick: clearFilters }, "Clear Filters"), /* @__PURE__ */ React.createElement("span", { className: "flex-1" }), snapshot && snapshot.deadlockDetected && /* @__PURE__ */ React.createElement("span", { className: "text-err font-bold" }, "DEADLOCK DETECTED"), /* @__PURE__ */ React.createElement("span", { role: "status", className: "thread-viewer-status " + (error && monitoring ? "text-err" : "text-text-faint") }, status)), /* @__PURE__ */ React.createElement(
+    HeapMemory,
+    {
+      snapshot,
+      history: visibleHeapHistory,
+      settingsControl,
+      retained: !monitoring || !store.allocationBaseline || !!error
+    }
+  ), /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-table-viewport flex-1 min-h-0 overflow-auto" }, /* @__PURE__ */ React.createElement(
     "table",
     {
       className: "dt dt-resizable thread-viewer w-full table-fixed",
@@ -733,9 +1580,10 @@ function ThreadViewerTab() {
       "th",
       {
         key: col.key,
+        scope: "col",
         className: "sortable",
         title: col.title || "Sort by " + col.label,
-        "aria-sort": sort.key === col.key ? sort.dir === "desc" ? "descending" : "ascending" : "none"
+        "aria-sort": sort.key === col.key ? sort.dir === "desc" ? "descending" : "ascending" : void 0
       },
       /* @__PURE__ */ React.createElement(
         "button",
@@ -762,6 +1610,18 @@ function ThreadViewerTab() {
   )));
 }
 function register(platform2) {
+  let userId = samplingUserId();
+  platform2.store?.subscribe?.("user", () => {
+    const nextUserId = samplingUserId();
+    if (nextUserId !== userId) {
+      userId = nextUserId;
+      resetSession();
+      if (userId && store.listeners.size) {
+        syncSamplingSettings();
+        syncWithServer();
+      }
+    }
+  });
   platform2.registerDashboardTab({
     id: "thread-viewer",
     label: "Thread Viewer",

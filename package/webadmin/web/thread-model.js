@@ -1,5 +1,7 @@
 /* Pure snapshot helpers shared by rendering, filtering and regression tests. */
 
+import { SAMPLING_FIELDS } from './sampling-settings.js';
+
 export const CATEGORIES = [
     'Channel Processing', 'Channel Management', 'Executor', 'Database Pool',
     'HTTP / Servlet', 'Event System', 'Plugin', 'Scheduler', 'JMX / Management',
@@ -31,6 +33,16 @@ const num = (value, fallback = 0) => {
 };
 const str = value => value === undefined || value === null || value === '' ? null : String(value);
 const id = value => str(value)?.toLowerCase() ?? null;
+const BYTES_PER_MB = 1_000_000;
+const BYTES_PER_MIB = 1024 ** 2;
+const MAX_HEAP_HISTORY_MINUTES = SAMPLING_FIELDS.historyMinutes.max;
+const HEAP_HISTORY_LIMIT = MAX_HEAP_HISTORY_MINUTES * 60 / SAMPLING_FIELDS.intervalSeconds.min + 1;
+
+function nullableCounter(value) {
+    if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value))) return null;
+    const counter = Number(value);
+    return Number.isSafeInteger(counter) && counter >= 0 ? counter : null;
+}
 
 export function normalizeThread(t, asList) {
     if (!t || typeof t !== 'object') return null;
@@ -46,6 +58,8 @@ export function normalizeThread(t, asList) {
         cpuTimeNanos,
         userTimeNanos: num(t.userTimeNanos, -1),
         cpuMs: cpuTimeNanos >= 0 ? Math.floor(cpuTimeNanos / 1_000_000) : -1,
+        allocatedBytes: nullableCounter(t.allocatedBytes),
+        allocatedMBPerSecond: null,
         blockedCount: num(t.blockedCount),
         blockedTimeMs: num(t.blockedTimeMs, -1),
         waitedCount: num(t.waitedCount),
@@ -79,6 +93,11 @@ export function decodeSnapshot(raw, asList) {
         daemonThreadCount: num(raw.daemonThreadCount),
         peakThreadCount: num(raw.peakThreadCount),
         deadlockDetected: asBool(raw.deadlockDetected),
+        heapUsedBytes: nullableCounter(raw.heapUsedBytes),
+        heapCommittedBytes: nullableCounter(raw.heapCommittedBytes),
+        heapMaxBytes: nullableCounter(raw.heapMaxBytes),
+        jvmStartTimeMillis: nullableCounter(raw.jvmStartTimeMillis),
+        sampleUptimeMillis: nullableCounter(raw.sampleUptimeMillis),
         threads: asList(raw.threads, 'threadInfo')
             .map(t => normalizeThread(t, asList)).filter(t => t && t.name),
         channels: asList(raw.channels, 'channelInfo').filter(c => c && c.id).map(c => ({
@@ -87,6 +106,47 @@ export function decodeSnapshot(raw, asList) {
         }))
     };
 }
+
+export function addAllocationRates(snapshot, previous) {
+    if (!previous || snapshot.jvmStartTimeMillis === null || snapshot.jvmStartTimeMillis !== previous.jvmStartTimeMillis
+            || snapshot.sampleUptimeMillis === null || previous.sampleUptimeMillis === null) return;
+    const elapsedSeconds = (snapshot.sampleUptimeMillis - previous.sampleUptimeMillis) / 1000;
+    if (elapsedSeconds <= 0) return;
+
+    const previousBytes = new Map(previous.threads.map(t => [t.threadId, t.allocatedBytes]));
+    for (const thread of snapshot.threads) {
+        const before = previousBytes.get(thread.threadId);
+        const after = thread.allocatedBytes;
+        if (thread.threadId > 0 && before != null && after !== null && after >= before) {
+            thread.allocatedMBPerSecond = (after - before) / BYTES_PER_MB / elapsedSeconds;
+        }
+    }
+}
+
+export function appendHeapSample(history, snapshot) {
+    const { jvmStartTimeMillis, sampleUptimeMillis, heapUsedBytes, heapCommittedBytes } = snapshot;
+    if (jvmStartTimeMillis === null || sampleUptimeMillis === null) return [];
+    const last = history.at(-1);
+    if (last && (last.jvmStartTimeMillis !== jvmStartTimeMillis || last.sampleUptimeMillis > sampleUptimeMillis)) {
+        history = [];
+    } else if (last?.sampleUptimeMillis === sampleUptimeMillis) {
+        history = history.slice(0, -1);
+    }
+    const samples = [...history, { jvmStartTimeMillis, sampleUptimeMillis, heapUsedBytes, heapCommittedBytes }];
+    return heapHistoryWithin(samples, MAX_HEAP_HISTORY_MINUTES).slice(-HEAP_HISTORY_LIMIT);
+}
+
+export function heapHistoryWithin(history, minutes) {
+    if (!history.length) return history;
+    const cutoff = history.at(-1).sampleUptimeMillis - minutes * 60_000;
+    const first = history.findIndex(point => point.sampleUptimeMillis >= cutoff);
+    return first > 0 ? history.slice(first) : history;
+}
+
+const heapNumber = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+
+export const formatHeapBytes = bytes => bytes === null ? 'Unavailable' : `${heapNumber.format(bytes / BYTES_PER_MIB)} MiB`;
+export const formatAllocationRate = rate => rate === null ? '—' : rate > 0 && rate < 0.01 ? '<0.01' : rate.toFixed(2);
 
 export function channelOptions(snapshot, selectedId = '') {
     const byId = new Map((snapshot?.channels || []).map(c => [c.id, { ...c }]));

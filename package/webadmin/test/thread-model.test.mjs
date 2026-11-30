@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { decodeSnapshot as normalizeSnapshot, channelOptions, categoryOptions, filterThreads,
-    detailText } from '../web/thread-model.js';
+    detailText, addAllocationRates, appendHeapSample, heapHistoryWithin } from '../web/thread-model.js';
 
 import { asList } from './wire-fixture.mjs';
 
@@ -99,4 +99,76 @@ test('copied details preserve attribution, deployed/saved mismatch and unavailab
     assert.match(text, /Saved channel name: Saved rename \(differs from captured channel name\)/);
     assert.match(text, /Resolution: matched/);
     assert.match(text, /Match reason: Deployed channel and connector metadata match/);
+});
+
+const MiB = 1024 ** 2;
+
+function memorySample(uptime, threads = [thread({ allocatedBytes: 0 })], jvmStart = 1000) {
+    return normalizeSnapshot({ threads, jvmStartTimeMillis: jvmStart, sampleUptimeMillis: uptime,
+        heapUsedBytes: String(12 * MiB), heapCommittedBytes: 16 * MiB, heapMaxBytes: -1 }, asList);
+}
+
+test('decodes optional counters without replacing missing quantities or genuine zeroes', () => {
+    const legacy = snapshot();
+    assert.equal(legacy.heapUsedBytes, null);
+    assert.equal(legacy.sampleUptimeMillis, null);
+    assert.equal(legacy.threads[0].allocatedBytes, null);
+    const sample = memorySample(0, [thread({ allocatedBytes: '0' }), thread({ allocatedBytes: Number.MAX_SAFE_INTEGER + 1 })]);
+    assert.equal(sample.heapUsedBytes, 12 * MiB);
+    assert.equal(sample.heapCommittedBytes, 16 * MiB);
+    assert.equal(sample.heapMaxBytes, null);
+    assert.equal(sample.sampleUptimeMillis, 0);
+    assert.equal(sample.threads[0].allocatedBytes, 0);
+    assert.equal(sample.threads[1].allocatedBytes, null);
+});
+
+test('calculates allocation from actual JVM elapsed time and keeps unavailable rates distinct', () => {
+    const before = memorySample(2500, [thread({ allocatedBytes: 5 * MiB }), thread({ threadId: 91, allocatedBytes: 1 }),
+        thread({ threadId: 92, allocatedBytes: 7 }), thread({ threadId: 93 })]);
+    const after = memorySample(10500, [thread({ name: 'Reassigned worker', allocatedBytes: 25 * MiB }),
+        thread({ threadId: 91, allocatedBytes: 1 }), thread({ threadId: 92, allocatedBytes: 5 }),
+        thread({ threadId: 93, allocatedBytes: 20 }), thread({ threadId: 94, allocatedBytes: 100 })]);
+    addAllocationRates(after, before);
+    assert.deepEqual(after.threads.map(t => t.allocatedMBPerSecond), [2.62144, 0, null, null, null]);
+
+    for (const next of [memorySample(10500), memorySample(500), memorySample(null), memorySample(12000, undefined, 2000)]) {
+        addAllocationRates(next, after);
+        assert.equal(next.threads[0].allocatedMBPerSecond, null);
+    }
+    const absent = memorySample(11000, []);
+    const returned = memorySample(11500, [thread({ allocatedBytes: 26 * MiB })]);
+    addAllocationRates(returned, absent);
+    assert.equal(returned.threads[0].allocatedMBPerSecond, null);
+});
+
+test('chart window selects existing data without discarding the longer history', () => {
+    let history = [];
+    for (let index = 0; index < 70; index++) history = appendHeapSample(history, memorySample(index * 5000));
+    assert.equal(history.length, 70);
+    assert.equal(heapHistoryWithin(history, 5).length, 61);
+    assert.equal(heapHistoryWithin(history, 5)[0].sampleUptimeMillis, 45000);
+    assert.equal(heapHistoryWithin(history, 1).length, 13);
+    assert.equal(heapHistoryWithin(history, 30).length, 70);
+    assert.equal(history.at(-1).sampleUptimeMillis, 345000);
+
+    history = appendHeapSample(history, { ...memorySample(345000), heapUsedBytes: MiB });
+    assert.equal(history.length, 70);
+    assert.equal(history.at(-1).heapUsedBytes, MiB);
+    history = appendHeapSample(history, memorySample(2146000));
+    assert.equal(history.length, 1);
+    history = appendHeapSample(history, memorySample(5000, undefined, 2000));
+    assert.equal(history[0].jvmStartTimeMillis, 2000);
+    assert.equal(history.length, 1);
+});
+
+test('heap retention fits a 30-minute window at one second and bounds extra manual refreshes', () => {
+    let history = [];
+    for (let index = 0; index <= 1800; index++) history = appendHeapSample(history, memorySample(index * 1000));
+    assert.equal(history.length, 1801);
+    assert.equal(history[0].sampleUptimeMillis, 0);
+
+    history = appendHeapSample(history, memorySample(1800500));
+    history = appendHeapSample(history, memorySample(1800999));
+    assert.equal(history.length, 1801);
+    assert.equal(history[0].sampleUptimeMillis, 2000);
 });

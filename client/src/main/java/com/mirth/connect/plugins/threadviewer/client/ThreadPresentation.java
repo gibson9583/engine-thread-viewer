@@ -21,8 +21,25 @@ final class ThreadPresentation {
 
     static final String CPU_NOTE = "CPU and user time are lifetime thread totals, including work for other channels.";
     static final ChannelOption ALL_CHANNELS = new ChannelOption(null, "All Channels");
+    private static final double BYTES_PER_MIB = 1024.0 * 1024.0;
 
     private ThreadPresentation() {}
+
+    static String heapSummary(ThreadSnapshot snapshot) {
+        Long used = snapshot.getHeapUsedBytes();
+        Long committed = snapshot.getHeapCommittedBytes();
+        Long max = snapshot.getHeapMaxBytes();
+        if (used == null && committed == null && max == null) return "JVM heap unavailable";
+        return "JVM heap   " + heapSize(used) + " used / " + heapSize(max) + " max   |   "
+                + heapSize(committed) + " committed";
+    }
+
+    private static String heapSize(Long bytes) {
+        if (bytes == null || bytes < 0) return "—";
+        double mib = bytes / BYTES_PER_MIB;
+        return mib >= 1024 ? String.format(Locale.ROOT, "%.1f GiB", mib / 1024)
+                : String.format(Locale.ROOT, "%.1f MiB", mib);
+    }
 
     static final class ChannelOption {
         final String id;

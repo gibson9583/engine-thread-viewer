@@ -6,6 +6,7 @@ import java.awt.Dimension;
 import java.awt.Font;
 import java.awt.Point;
 import java.awt.event.ActionEvent;
+import java.awt.event.MouseEvent;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -14,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -46,6 +48,7 @@ import javax.swing.event.DocumentListener;
 import javax.swing.event.ListSelectionEvent;
 import javax.swing.table.AbstractTableModel;
 import javax.swing.table.DefaultTableCellRenderer;
+import javax.swing.table.JTableHeader;
 import javax.swing.table.TableRowSorter;
 
 import org.apache.logging.log4j.LogManager;
@@ -70,9 +73,13 @@ public class ThreadViewerPanel extends JPanel {
 
     private static final int POLL_INTERVAL_SECONDS = 5;
     private static final Color BORDER_COLOR = new Color(180, 180, 180);
+    private static final int CPU_COLUMN = 2;
+    private static final int ALLOCATION_COLUMN = 3;
+    private static final String ALLOCATION_TOOLTIP = "Megabytes allocated per second by this thread over the last sampling interval. "
+            + "One MB is 1,000,000 bytes. Shared threads may serve several channels.";
 
     private static final String[] COLUMN_NAMES = {
-        "Thread Name", "State", "Lifetime CPU (ms)", "Category",
+        "Thread Name", "State", "Lifetime CPU (ms)", "Allocation rate (MB/s)", "Category",
         "Blocked", "Waited", "Channel", "Connector", "Role", "Association"
     };
 
@@ -82,6 +89,8 @@ public class ThreadViewerPanel extends JPanel {
     private final JButton exportBtn;
     private final JLabel statusLabel;
     private final JLabel deadlockLabel;
+    private final JLabel heapLabel;
+    private final HeapTrend heapTrend;
     private final JTextField searchField;
     private final JComboBox<ChannelOption> channelCombo;
     private final JComboBox<String> categoryCombo;
@@ -96,6 +105,7 @@ public class ThreadViewerPanel extends JPanel {
 
     // Cached snapshot — retained after stop for browsing and export
     private final AtomicReference<ThreadSnapshot> lastSnapshot = new AtomicReference<>();
+    private final ThreadMemoryHistory memoryHistory = new ThreadMemoryHistory();
 
     // State
     private final AtomicBoolean monitoring = new AtomicBoolean(false);
@@ -157,6 +167,15 @@ public class ThreadViewerPanel extends JPanel {
         btnRow.add(deadlockLabel);
         controlPanel.add(btnRow, "span 2, growx");
 
+        heapLabel = new JLabel("JVM heap —");
+        heapLabel.setToolTipText("Used heap, JVM heap limit, and heap memory reserved by the JVM.");
+        heapTrend = new HeapTrend();
+        JPanel heapRow = new JPanel(new MigLayout("insets 0, gap 8, hidemode 3"));
+        heapRow.setOpaque(false);
+        heapRow.add(heapLabel);
+        heapRow.add(heapTrend);
+        controlPanel.add(heapRow, "span 2, left");
+
         // Filters
         searchField = new JTextField();
         searchField.getDocument().addDocumentListener(new DocumentListener() {
@@ -210,22 +229,38 @@ public class ThreadViewerPanel extends JPanel {
         table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         table.setGridColor(UIConstants.GRID_COLOR);
         table.getColumnModel().getColumn(1).setCellRenderer(new StateCellRenderer());
-        table.getColumnModel().getColumn(2).setCellRenderer(new DefaultTableCellRenderer() {
+        table.getColumnModel().getColumn(CPU_COLUMN).setCellRenderer(new DefaultTableCellRenderer() {
             @Override protected void setValue(Object value) {
                 setHorizontalAlignment(javax.swing.SwingConstants.RIGHT);
                 super.setValue(value != null ? value : "Unavailable");
             }
         });
+        table.getColumnModel().getColumn(ALLOCATION_COLUMN).setCellRenderer(new DefaultTableCellRenderer() {
+            @Override protected void setValue(Object value) {
+                setHorizontalAlignment(javax.swing.SwingConstants.RIGHT);
+                super.setValue(value instanceof Double rate ? String.format(Locale.ROOT, "%.2f", rate) : "—");
+            }
+        });
+        table.setTableHeader(new JTableHeader(table.getColumnModel()) {
+            @Override public String getToolTipText(MouseEvent event) {
+                int column = columnAtPoint(event.getPoint());
+                return column >= 0 && table.convertColumnIndexToModel(column) == ALLOCATION_COLUMN
+                        ? ALLOCATION_TOOLTIP : super.getToolTipText(event);
+            }
+        });
 
-        int[] widths = {280, 100, 125, 120, 60, 60, 150, 130, 150, 130};
+        int[] widths = {280, 100, 125, 140, 120, 60, 60, 150, 130, 150, 130};
         for (int i = 0; i < widths.length; i++) {
             table.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
         }
+        JTableHeader header = table.getTableHeader();
+        int allocationWidth = header.getFontMetrics(header.getFont()).stringWidth(COLUMN_NAMES[ALLOCATION_COLUMN]) + 24;
+        table.getColumnModel().getColumn(ALLOCATION_COLUMN).setMinWidth(allocationWidth);
 
         sorter = new TableRowSorter<>(tableModel);
         table.setRowSorter(sorter);
         sorter.setSortKeys(List.of(
-                new javax.swing.RowSorter.SortKey(2, SortOrder.DESCENDING)));
+                new javax.swing.RowSorter.SortKey(CPU_COLUMN, SortOrder.DESCENDING)));
         table.getSelectionModel().addListSelectionListener(this::onThreadSelected);
 
         JScrollPane tableScroll = new JScrollPane(table);
@@ -264,6 +299,7 @@ public class ThreadViewerPanel extends JPanel {
         }
         long currentGeneration = generation.incrementAndGet();
         refreshPendingGeneration.set(-1);
+        memoryHistory.reset();
 
         toggleBtn.setText("Stop Monitoring");
         refreshBtn.setEnabled(false);
@@ -319,6 +355,7 @@ public class ThreadViewerPanel extends JPanel {
         }
         long stoppedGeneration = generation.getAndIncrement();
         stopPolling();
+        memoryHistory.clearAllocationBaseline();
 
         toggleBtn.setText("Start Monitoring");
         refreshBtn.setEnabled(false);
@@ -385,7 +422,10 @@ public class ThreadViewerPanel extends JPanel {
             deactivateMonitoring();
             generation.incrementAndGet();
             lastSnapshot.set(null);
-            tableModel.setThreads(new ArrayList<>());
+            memoryHistory.reset();
+            heapLabel.setText("JVM heap —");
+            heapTrend.setSamples(memoryHistory.heapSamples());
+            tableModel.setThreads(List.of(), Map.of());
             channelCombo.setSelectedIndex(0);
             updateChannelFilter(new ThreadSnapshot());
             clearFilters();
@@ -417,9 +457,12 @@ public class ThreadViewerPanel extends JPanel {
     private void updateUI(ThreadSnapshot snapshot) {
         Long selectedId = selectedThreadId();
         lastSnapshot.set(snapshot);
+        Map<Long, Double> allocationRates = memoryHistory.update(snapshot);
+        heapLabel.setText(ThreadPresentation.heapSummary(snapshot));
+        heapTrend.setSamples(memoryHistory.heapSamples());
         updatingThreads = true;
         try {
-            tableModel.setThreads(snapshot.getThreads());
+            tableModel.setThreads(snapshot.getThreads(), allocationRates);
             updateChannelFilter(snapshot);
             applyFilters();
             restoreThreadSelection(selectedId);
@@ -666,10 +709,12 @@ public class ThreadViewerPanel extends JPanel {
     // ── Table model ──────────────────────────────────────────
 
     private static class ThreadTableModel extends AbstractTableModel {
-        private List<ThreadInfo> threads = new ArrayList<>();
+        private List<ThreadInfo> threads = List.of();
+        private Map<Long, Double> allocationRates = Map.of();
 
-        void setThreads(List<ThreadInfo> data) {
-            this.threads = (data != null) ? data : new ArrayList<>();
+        void setThreads(List<ThreadInfo> data, Map<Long, Double> allocationRates) {
+            this.threads = data != null ? data : List.of();
+            this.allocationRates = allocationRates;
             fireTableDataChanged();
         }
 
@@ -683,7 +728,11 @@ public class ThreadViewerPanel extends JPanel {
         @Override public String getColumnName(int col) { return COLUMN_NAMES[col]; }
 
         @Override public Class<?> getColumnClass(int col) {
-            return switch (col) { case 2, 4, 5 -> Long.class; default -> String.class; };
+            return switch (col) {
+                case ALLOCATION_COLUMN -> Double.class;
+                case CPU_COLUMN, 5, 6 -> Long.class;
+                default -> String.class;
+            };
         }
 
         @Override public Object getValueAt(int row, int col) {
@@ -692,14 +741,15 @@ public class ThreadViewerPanel extends JPanel {
             return switch (col) {
                 case 0 -> ti.getName();
                 case 1 -> ti.getState();
-                case 2 -> ti.getCpuTimeNanos() >= 0 ? ti.getCpuTimeNanos() / 1_000_000 : null;
-                case 3 -> ti.getCategory();
-                case 4 -> ti.getBlockedCount();
-                case 5 -> ti.getWaitedCount();
-                case 6 -> ti.getChannelName() != null ? ti.getChannelName() : "";
-                case 7 -> ti.getConnectorName() != null ? ti.getConnectorName() : "";
-                case 8 -> ti.getRole() != null ? ti.getRole() : "";
-                case 9 -> ThreadPresentation.associationLabel(ti.getAssociationKind());
+                case CPU_COLUMN -> ti.getCpuTimeNanos() >= 0 ? ti.getCpuTimeNanos() / 1_000_000 : null;
+                case ALLOCATION_COLUMN -> allocationRates.get(ti.getThreadId());
+                case 4 -> ti.getCategory();
+                case 5 -> ti.getBlockedCount();
+                case 6 -> ti.getWaitedCount();
+                case 7 -> ti.getChannelName() != null ? ti.getChannelName() : "";
+                case 8 -> ti.getConnectorName() != null ? ti.getConnectorName() : "";
+                case 9 -> ti.getRole() != null ? ti.getRole() : "";
+                case 10 -> ThreadPresentation.associationLabel(ti.getAssociationKind());
                 default -> "";
             };
         }

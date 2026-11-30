@@ -40,14 +40,16 @@ import { platform } from '@oie/web-shell';
 import { TV_CSS } from './tv-css.generated.js';
 import { asBool, decodeSnapshot, channelOptions,
     categoryOptions, associationLabel, filterThreads, formatTimeMs, formatTimeNanos,
-    attributionLines, detailText } from './thread-model.js';
+    attributionLines, detailText, addAllocationRates, appendHeapSample, formatHeapBytes,
+    formatAllocationRate, heapHistoryWithin } from './thread-model.js';
+import { DEFAULT_SAMPLING, SAMPLING_FIELDS, isSamplingValue, loadSamplingSettings,
+    samplingKey, saveSamplingSettings } from './sampling-settings.js';
 
 const React = platform.React;
 const api = platform.api;
 const { h, modal, toast, downloadFile, fmtDate } = platform.ui;
 
 const EXT = '/extensions/threadviewer';
-const POLL_MS = 5000;
 const STYLE_ID = 'thread-viewer-style';
 
 const STATES = ['RUNNABLE', 'WAITING', 'TIMED_WAITING', 'BLOCKED', 'NEW', 'TERMINATED'];
@@ -68,6 +70,13 @@ const store = {
     monitoring: false,
     starting: false,
     snapshot: null,        // last normalized snapshot — retained after Stop
+    allocationBaseline: null,
+    heapHistory: [],
+    sampling: DEFAULT_SAMPLING,
+    samplingKey: null,
+    samplingLookup: null,
+    pendingSamplingSettings: {},
+    samplingGeneration: 0,
     error: null,           // last fetch error message
     notInstalledStatus: null,
     // Filters, sort and selection survive re-mounts too (the tab re-mounts on every
@@ -131,7 +140,78 @@ function clearPoll() {
 
 function armPoll() {
     clearPoll();
-    store.timer = setTimeout(fetchSnapshot, POLL_MS);
+    store.timer = setTimeout(fetchSnapshot, store.sampling.intervalSeconds * 1000);
+}
+
+function samplingUserId() {
+    const id = platform.store?.getState?.('user')?.id;
+    return id != null && id !== '' ? String(id) : null;
+}
+
+function applySamplingSettings(settings) {
+    const intervalChanged = store.sampling.intervalSeconds !== settings.intervalSeconds;
+    store.sampling = settings;
+    if (intervalChanged && store.monitoring && !store.fetching) armPoll();
+    emit();
+}
+
+function syncSamplingSettings() {
+    const userId = samplingUserId();
+    if (!userId || store.samplingKey || store.samplingLookup) return store.samplingLookup;
+
+    const lookup = Promise.resolve()
+        .then(() => api.server?.id ? api.server.id() : api.get('/server/id', null, { raw: true }))
+        .then(serverId => {
+            if (store.samplingLookup !== lookup || samplingUserId() !== userId) return;
+            const key = samplingKey(serverId, userId);
+            if (!key) return;
+
+            const settings = { ...loadSamplingSettings(key), ...store.pendingSamplingSettings };
+            if (Object.keys(store.pendingSamplingSettings).length) saveSamplingSettings(key, settings);
+            store.pendingSamplingSettings = {};
+            store.samplingKey = key;
+            applySamplingSettings(settings);
+        })
+        .catch(() => { /* Keep session-only settings if the engine ID is unavailable. */ })
+        .finally(() => { if (store.samplingLookup === lookup) store.samplingLookup = null; });
+    store.samplingLookup = lookup;
+    return lookup;
+}
+
+function setSamplingSetting(name, value) {
+    if (!isSamplingValue(SAMPLING_FIELDS[name], value) || store.sampling[name] === value) return;
+
+    const settings = { ...store.sampling, [name]: value };
+    if (store.samplingKey) {
+        saveSamplingSettings(store.samplingKey, settings);
+    } else {
+        store.pendingSamplingSettings[name] = value;
+        syncSamplingSettings();
+    }
+    applySamplingSettings(settings);
+}
+
+function invalidateSampleRequests() {
+    clearPoll();
+    store.fetching = false;
+    store.allocationBaseline = null;
+    return ++store.samplingGeneration;
+}
+
+function resetSession() {
+    invalidateSampleRequests();
+    store.monitoring = false;
+    store.starting = false;
+    store.synced = false;
+    store.snapshot = null;
+    store.heapHistory = [];
+    store.sampling = DEFAULT_SAMPLING;
+    store.samplingKey = null;
+    store.samplingLookup = null;
+    store.pendingSamplingSettings = {};
+    store.error = null;
+    store.notInstalledStatus = null;
+    emit();
 }
 
 async function fetchSnapshot() {
@@ -151,47 +231,67 @@ async function fetchSnapshot() {
         return;
     }
     store.fetching = true;
+    const generation = store.samplingGeneration;
     try {
-        const snapshot = normalizeSnapshot(await api.get(EXT + '/threads'));
-        if (snapshot) store.snapshot = snapshot;
+        const raw = await api.get(EXT + '/threads');
+        if (generation !== store.samplingGeneration) return;
+        const snapshot = normalizeSnapshot(raw);
+        if (!snapshot) throw new Error('The server returned an empty thread snapshot.');
+        addAllocationRates(snapshot, store.allocationBaseline);
+        store.heapHistory = appendHeapSample(store.heapHistory, snapshot);
+        store.allocationBaseline = snapshot;
+        store.snapshot = snapshot;
         store.error = null;
         store.notInstalledStatus = null;
     } catch (e) {
-        store.error = e.message;
-        if (notInstalled(e)) store.notInstalledStatus = e.status;
+        if (generation === store.samplingGeneration) {
+            store.error = e.message;
+            if (notInstalled(e)) {
+                store.notInstalledStatus = e.status;
+                store.allocationBaseline = null;
+            }
+        }
     } finally {
-        store.fetching = false;
-        if (store.monitoring) armPoll();
-        emit();
+        if (generation === store.samplingGeneration) {
+            store.fetching = false;
+            if (store.monitoring) armPoll();
+            emit();
+        }
     }
 }
 
 async function startMonitoring() {
     if (store.monitoring || store.starting) return;
+    const generation = invalidateSampleRequests();
     store.starting = true;
     emit();
     try {
         await api.post(EXT + '/activate');
+        if (generation !== store.samplingGeneration) return;
         store.monitoring = true;
+        store.heapHistory = [];
         store.error = null;
         store.notInstalledStatus = null;
         fetchSnapshot();
     } catch (e) {
+        if (generation !== store.samplingGeneration) return;
         if (notInstalled(e)) {
             store.notInstalledStatus = e.status;
         } else {
             toast('Failed to activate thread monitoring: ' + e.message, 'error');
         }
     } finally {
-        store.starting = false;
-        emit();
+        if (generation === store.samplingGeneration) {
+            store.starting = false;
+            emit();
+        }
     }
 }
 
 function stopMonitoring() {
     if (!store.monitoring) return;
     store.monitoring = false;
-    clearPoll();
+    invalidateSampleRequests();
     emit();
     // Fire-and-forget, Swing parity (deactivate failure is expected when
     // disconnecting) — the last snapshot is retained for browsing/export.
@@ -203,13 +303,15 @@ function stopMonitoring() {
 async function syncWithServer() {
     if (store.synced) return;
     store.synced = true;
+    const generation = store.samplingGeneration;
     try {
-        if (asBool(await api.get(EXT + '/active'))) {
+        const active = asBool(await api.get(EXT + '/active'));
+        if (active && generation === store.samplingGeneration) {
             store.monitoring = true;
             fetchSnapshot();
         }
     } catch (e) {
-        if (notInstalled(e)) {
+        if (generation === store.samplingGeneration && notInstalled(e)) {
             store.notInstalledStatus = e.status;
             emit();
         }
@@ -229,6 +331,8 @@ function filteredThreads() {
     rows = rows.slice().sort((a, b) => {
         const va = col.get(a);
         const vb = col.get(b);
+        if (va === null) return vb === null ? 0 : 1;
+        if (vb === null) return -1;
         const cmp = col.num
             ? (Number(va) - Number(vb))
             : String(va ?? '').localeCompare(String(vb ?? ''));
@@ -409,13 +513,146 @@ function exportThreadDump() {
         buildThreadDump(snapshot), 'text/plain');
 }
 
+/* ---- JVM heap summary and history --------------------------------------- */
+
+function HeapTrend({ history, maxBytes, sampleCount, emptyText }) {
+    const canvasRef = React.useRef(null);
+    const start = history[0]?.sampleUptimeMillis ?? 0;
+    const elapsed = (history.at(-1)?.sampleUptimeMillis ?? start) - start;
+    const scaleMax = Math.max(maxBytes ?? 0,
+        ...history.flatMap(point => [point.heapUsedBytes ?? 0, point.heapCommittedBytes ?? 0]));
+
+    React.useEffect(() => {
+        const canvas = canvasRef.current;
+        const ctx = canvas?.getContext('2d');
+        if (!ctx) return;
+
+        const draw = () => {
+            const { width, height } = canvas.getBoundingClientRect();
+            if (width <= 0 || height <= 0) return;
+
+            const ratio = window.devicePixelRatio || 1;
+            const pixelWidth = Math.max(1, Math.round(width * ratio));
+            const pixelHeight = Math.max(1, Math.round(height * ratio));
+            if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+            if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+            ctx.setTransform(pixelWidth / width, 0, 0, pixelHeight / height, 0, 0);
+
+            const styles = getComputedStyle(canvas);
+            const padding = 4;
+            const plotWidth = Math.max(0, width - 2 * padding);
+            const plotHeight = Math.max(0, height - 2 * padding);
+            ctx.clearRect(0, 0, width, height);
+            ctx.lineWidth = 1.5;
+            for (const [field, token, dash] of [
+                ['heapCommittedBytes', '--text-dim', [5, 4]],
+                ['heapUsedBytes', '--accent', []]
+            ]) {
+                ctx.strokeStyle = ctx.fillStyle = styles.getPropertyValue(token).trim();
+                ctx.setLineDash(dash);
+                ctx.beginPath();
+                let connected = false;
+                const points = [];
+                for (const point of history) {
+                    const value = point[field];
+                    if (value === null) {
+                        connected = false;
+                        continue;
+                    }
+                    const progress = elapsed ? (point.sampleUptimeMillis - start) / elapsed : 1;
+                    const x = padding + progress * plotWidth;
+                    const y = height - padding - value / Math.max(1, scaleMax) * plotHeight;
+                    if (connected) ctx.lineTo(x, y);
+                    else ctx.moveTo(x, y);
+                    points.push([x, y]);
+                    connected = true;
+                }
+                ctx.stroke();
+                for (const [x, y] of points) {
+                    ctx.beginPath();
+                    ctx.arc(x, y, 1.75, 0, 2 * Math.PI);
+                    ctx.fill();
+                }
+            }
+        };
+
+        draw();
+        const observer = new ResizeObserver(draw);
+        observer.observe(canvas);
+        window.addEventListener('resize', draw);
+        const unsubscribeTheme = platform.store?.subscribe?.('theme', draw);
+        return () => {
+            observer.disconnect();
+            window.removeEventListener('resize', draw);
+            unsubscribeTheme?.();
+        };
+    }, [history, start, elapsed, scaleMax]);
+
+    const used = history.map(point => point.heapUsedBytes).filter(value => value !== null);
+    const seconds = Math.round(elapsed / 1000);
+    const duration = seconds >= 60 ? `${Math.floor(seconds / 60)} min ${seconds % 60} s` : `${seconds || '<1'} s`;
+    const sampleLabel = sampleCount === 1 ? '1 sample' : `${sampleCount} samples over ${duration}`;
+    const usedRange = used.length ? `Used range ${formatHeapBytes(Math.min(...used))} to ${formatHeapBytes(Math.max(...used))}.` : 'Used values unavailable.';
+    return (
+        <div className="thread-viewer-heap-history">
+            <div className="thread-viewer-heap-plot">
+                <div className="thread-viewer-heap-scale" aria-hidden="true">
+                    <span>{sampleCount || maxBytes !== null ? formatHeapBytes(scaleMax) : '—'}</span><span>0 MiB</span>
+                </div>
+                <div className="thread-viewer-heap-series">
+                    <canvas ref={canvasRef} role={sampleCount ? 'img' : undefined} aria-hidden={sampleCount ? undefined : true}
+                        aria-label={sampleCount ? `Heap used and committed, ${sampleLabel}. ${usedRange}` : undefined}
+                        className="thread-viewer-heap-chart" />
+                    {!sampleCount && <span className="thread-viewer-heap-empty">{emptyText}</span>}
+                </div>
+            </div>
+            <div className="thread-viewer-heap-legend">
+                <span className="thread-viewer-heap-used">Used</span>
+                <span className="thread-viewer-heap-committed">Committed</span>
+                {sampleCount > 0 && <span>{sampleCount === 1 ? sampleLabel : `${sampleCount} samples · ${duration}`}</span>}
+            </div>
+        </div>
+    );
+}
+
+function HeapMemory({ snapshot, history, retained, settingsControl }) {
+    const { heapUsedBytes = null, heapCommittedBytes = null, heapMaxBytes = null } = snapshot ?? {};
+    const hasHeap = heapUsedBytes !== null || heapCommittedBytes !== null || heapMaxBytes !== null;
+    const sampleCount = history.filter(point => point.heapUsedBytes !== null || point.heapCommittedBytes !== null).length;
+    const emptyText = snapshot && !hasHeap ? 'Heap data unavailable.' : 'Waiting for a timed heap sample.';
+
+    return (
+        <section className="thread-viewer-heap" aria-label="JVM heap">
+            <div className="thread-viewer-heap-header">
+                <div className="thread-viewer-heap-summary">
+                    <strong>JVM heap</strong>
+                    {hasHeap && <>
+                        <span>{heapUsedBytes === null ? 'Used unavailable' : `${formatHeapBytes(heapUsedBytes)} used`}
+                            {' / '}{heapMaxBytes === null ? 'max unavailable' : `${formatHeapBytes(heapMaxBytes)} max`}</span>
+                        <span>{heapCommittedBytes === null ? 'Committed unavailable' : `${formatHeapBytes(heapCommittedBytes)} committed`}</span>
+                    </>}
+                    {retained && snapshot && (hasHeap || sampleCount > 0) && <span>Last capture</span>}
+                </div>
+                {settingsControl && <div className="thread-viewer-heap-controls">{settingsControl}</div>}
+            </div>
+            <HeapTrend history={history} maxBytes={heapMaxBytes} sampleCount={sampleCount} emptyText={emptyText} />
+        </section>
+    );
+}
+
 /* ---- table ----------------------------------------------------------------- */
+
+function displayedAllocationRate(thread) {
+    return store.monitoring && store.snapshot !== store.allocationBaseline ? null : thread.allocatedMBPerSecond;
+}
 
 const COLUMNS = [
     { key: 'name', label: 'Thread Name', get: t => t.name, width: 320 },
     { key: 'state', label: 'State', get: t => t.state, width: 110 },
     { key: 'cpu', label: 'Lifetime CPU (ms)', get: t => t.cpuMs, num: true, width: 140,
         title: 'Lifetime thread CPU, including work for previous channels; an em dash means unavailable' },
+    { key: 'allocation', label: 'Allocation rate (MB/s)', get: displayedAllocationRate, num: true, width: 148,
+        title: 'Average thread allocations since the previous capture, including objects that were later collected. An em dash means unavailable.' },
     { key: 'category', label: 'Category', get: t => t.category, width: 140 },
     { key: 'blocked', label: 'Blocked', get: t => t.blockedCount, num: true, width: 70 },
     { key: 'waited', label: 'Waited', get: t => t.waitedCount, num: true, width: 70 },
@@ -441,23 +678,68 @@ function ThreadRow({ t }) {
                     else if (!e.repeat) openThread(t.threadId);
                 }
             }} onDoubleClick={() => openThread(t.threadId)}>
-            <td className="truncate mono text-[12px]" title={t.name}>{t.name}</td>
-            <td className="whitespace-nowrap font-[650] text-[12px]" style={color ? { color } : null}>
+            <td className="truncate mono" title={t.name}>{t.name}</td>
+            <td title={t.state} className="font-[650]" style={color ? { color } : null}>
                 {t.state}{t.deadlocked ? ' ⚠' : ''}
             </td>
             <td className="num">{t.cpuMs >= 0 ? t.cpuMs : '—'}</td>
-            <td className="whitespace-nowrap text-[12px]">{t.category}</td>
+            <td className="num">{formatAllocationRate(displayedAllocationRate(t))}</td>
+            <td>{t.category}</td>
             <td className="num">{t.blockedCount}</td>
             <td className="num">{t.waitedCount}</td>
-            <td className="truncate text-[12px]" title={`${t.channelName || ''} [${t.channelId || 'unassigned'}]${t.savedChannelName && t.savedChannelName !== t.channelName ? `; saved name: ${t.savedChannelName}` : ''}`}>{t.channelName || t.channelId || ''}</td>
-            <td className="truncate text-[12px]" title={`${associationLabel(t.associationKind)}; ${t.resolutionStatus}${t.matchReason ? ': ' + t.matchReason : ''}`}>{associationLabel(t.associationKind)}</td>
-            <td className="truncate text-[12px]" title={t.role || ''}>{t.role || ''}</td>
-            <td className="truncate text-[12px]" title={t.connectorName || ''}>{t.connectorName || ''}</td>
+            <td className="truncate" title={`${t.channelName || ''} [${t.channelId || 'unassigned'}]${t.savedChannelName && t.savedChannelName !== t.channelName ? `; saved name: ${t.savedChannelName}` : ''}`}>{t.channelName || t.channelId || ''}</td>
+            <td className="truncate" title={`${associationLabel(t.associationKind)}; ${t.resolutionStatus}${t.matchReason ? ': ' + t.matchReason : ''}`}>{associationLabel(t.associationKind)}</td>
+            <td className="truncate" title={t.role || ''}>{t.role || ''}</td>
+            <td className="truncate" title={t.connectorName || ''}>{t.connectorName || ''}</td>
         </tr>
     );
 }
 
 /* ---- the dashboard tab ------------------------------------------------------ */
+
+function SamplingField({ name, label, unit, value }) {
+    const { min, max } = SAMPLING_FIELDS[name];
+    const [draft, setDraft] = React.useState(String(value));
+    const [invalid, setInvalid] = React.useState(false);
+    const errorId = React.useId();
+
+    React.useEffect(() => {
+        setDraft(String(value));
+        setInvalid(false);
+    }, [value]);
+
+    const commit = input => {
+        if (!input.validity.valid) {
+            setInvalid(true);
+            return;
+        }
+        setDraft(String(input.valueAsNumber));
+        setInvalid(false);
+        setSamplingSetting(name, input.valueAsNumber);
+    };
+
+    return (
+        <div className="thread-viewer-sampling-field">
+            <label>
+                <span>{label}</span>
+                <input type="number" min={min} max={max} step="1" required value={draft}
+                    aria-invalid={invalid} aria-describedby={invalid ? errorId : undefined}
+                    onChange={event => {
+                        setDraft(event.currentTarget.value);
+                        if (event.currentTarget.validity.valid) setInvalid(false);
+                    }}
+                    onBlur={event => commit(event.currentTarget)}
+                    onKeyDown={event => {
+                        if (event.key === 'Enter') commit(event.currentTarget);
+                    }} />
+                <span>{unit}</span>
+            </label>
+            {invalid && <span id={errorId} role="status" className="thread-viewer-sampling-error">
+                Enter a whole number from {min} to {max}.
+            </span>}
+        </div>
+    );
+}
 
 function ThreadViewerTab() {
     ensureStyle();
@@ -466,11 +748,20 @@ function ThreadViewerTab() {
     const [, force] = React.useReducer(x => x + 1, 0);
     React.useEffect(() => {
         store.listeners.add(force);
+        syncSamplingSettings();
         syncWithServer();
         return () => store.listeners.delete(force);
     }, []);
 
-    const { monitoring, starting, snapshot, error, notInstalledStatus, filters, sort } = store;
+    const { monitoring, starting, snapshot, error, notInstalledStatus, filters, sort, sampling, heapHistory } = store;
+    const visibleHeapHistory = React.useMemo(() => heapHistoryWithin(heapHistory, sampling.historyMinutes),
+        [heapHistory, sampling.historyMinutes]);
+    const settingsControl = (
+        <div className="thread-viewer-sampling">
+            <SamplingField name="intervalSeconds" label="Sample every" unit="s" value={sampling.intervalSeconds} />
+            <SamplingField name="historyMinutes" label="Chart window" unit="min" value={sampling.historyMinutes} />
+        </div>
+    );
 
     const setFilter = (key, value) => {
         store.filters = { ...store.filters, [key]: value };
@@ -525,7 +816,6 @@ function ThreadViewerTab() {
 
     return (
         <div className="thread-viewer-panel flex flex-col h-full min-h-0">
-            {/* toolbar: monitoring controls + filters + status */}
             <div className="taskbar thread-viewer-toolbar">
                 <button type="button" className={'btn btn-sm ' + (monitoring ? '' : 'btn-primary')}
                     disabled={starting}
@@ -584,8 +874,11 @@ function ThreadViewerTab() {
                 <span role="status" className={'thread-viewer-status ' + (error && monitoring ? 'text-err' : 'text-text-faint')}>{status}</span>
             </div>
 
+            <HeapMemory snapshot={snapshot} history={visibleHeapHistory} settingsControl={settingsControl}
+                retained={!monitoring || !store.allocationBaseline || !!error} />
+
             {/* scrollable thread table */}
-            <div className="flex-1 min-h-0 overflow-auto">
+            <div className="thread-viewer-table-viewport flex-1 min-h-0 overflow-auto">
                 <table className="dt dt-resizable thread-viewer w-full table-fixed"
                     style={{ minWidth: COLUMNS.reduce((sum, col) => sum + (store.colWidths[col.key] ?? col.width ?? 140), 0) + 'px' }}>
                     <colgroup>
@@ -599,10 +892,10 @@ function ThreadViewerTab() {
                     <thead>
                         <tr>
                             {COLUMNS.map((col, i) => (
-                                <th key={col.key}
+                                <th key={col.key} scope="col"
                                     className="sortable"
                                     title={col.title || ('Sort by ' + col.label)}
-                                    aria-sort={sort.key === col.key ? (sort.dir === 'desc' ? 'descending' : 'ascending') : 'none'}>
+                                    aria-sort={sort.key === col.key ? (sort.dir === 'desc' ? 'descending' : 'ascending') : undefined}>
                                     <button type="button" className="thread-viewer-sort" onClick={() => setSort(col.key)}
                                         aria-label={'Sort by ' + col.label}>
                                     {col.label}
@@ -631,6 +924,18 @@ function ThreadViewerTab() {
 }
 
 export function register(platform) {
+    let userId = samplingUserId();
+    platform.store?.subscribe?.('user', () => {
+        const nextUserId = samplingUserId();
+        if (nextUserId !== userId) {
+            userId = nextUserId;
+            resetSession();
+            if (userId && store.listeners.size) {
+                syncSamplingSettings();
+                syncWithServer();
+            }
+        }
+    });
     platform.registerDashboardTab({
         id: 'thread-viewer',
         label: 'Thread Viewer',

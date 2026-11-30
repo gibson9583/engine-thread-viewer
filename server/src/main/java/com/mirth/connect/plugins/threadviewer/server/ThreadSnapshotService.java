@@ -2,9 +2,12 @@ package com.mirth.connect.plugins.threadviewer.server;
 
 import java.lang.management.LockInfo;
 import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryUsage;
 import java.lang.management.MonitorInfo;
+import java.lang.management.RuntimeMXBean;
 import java.lang.management.ThreadMXBean;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -75,6 +78,10 @@ public class ThreadSnapshotService {
         ThreadMXBean bean = ManagementFactory.getThreadMXBean();
         java.lang.management.ThreadInfo[] jmxThreads =
                 bean.dumpAllThreads(true, true, MAX_STACK_DEPTH);
+        long[] threadIds = Arrays.stream(jmxThreads).mapToLong(java.lang.management.ThreadInfo::getThreadId).toArray();
+        long[] allocatedBytes = readThreadAllocatedBytes(bean, threadIds);
+        ThreadSnapshot snap = new ThreadSnapshot();
+        captureMemorySample(snap);
 
         // Deadlock detection
         long[] deadlockedIds = bean.findDeadlockedThreads();
@@ -100,14 +107,16 @@ public class ThreadSnapshotService {
         Map<String, Integer> stateCounts = new TreeMap<>();
         Map<String, Integer> categoryCounts = new TreeMap<>();
 
-        for (java.lang.management.ThreadInfo jt : jmxThreads) {
-            ThreadInfo ti = convert(jt, bean, deadlockSet, threadLookup, resolver);
+        for (int i = 0; i < jmxThreads.length; i++) {
+            ThreadInfo ti = convert(jmxThreads[i], bean, deadlockSet, threadLookup, resolver);
+            if (allocatedBytes != null && allocatedBytes[i] >= 0) {
+                ti.setAllocatedBytes(allocatedBytes[i]);
+            }
             threads.add(ti);
             stateCounts.merge(ti.getState(), 1, Integer::sum);
             categoryCounts.merge(ti.getCategory(), 1, Integer::sum);
         }
 
-        ThreadSnapshot snap = new ThreadSnapshot();
         snap.setTimestamp(System.currentTimeMillis());
         snap.setTotalThreadCount(bean.getThreadCount());
         snap.setDaemonThreadCount(bean.getDaemonThreadCount());
@@ -121,6 +130,41 @@ public class ThreadSnapshotService {
         snap.setChannels(channelMetadata.options(threads));
 
         return snap;
+    }
+
+    static long[] readThreadAllocatedBytes(ThreadMXBean bean, long[] threadIds) {
+        try {
+            if (bean instanceof com.sun.management.ThreadMXBean allocationBean
+                    && allocationBean.isThreadAllocatedMemorySupported()
+                    && allocationBean.isThreadAllocatedMemoryEnabled()) {
+                return allocationBean.getThreadAllocatedBytes(threadIds);
+            }
+        } catch (UnsupportedOperationException | SecurityException | NoClassDefFoundError e) {
+            // Optional on some JVMs. The rest of the snapshot is still available.
+            logger.debug("Thread allocation counters unavailable", e);
+        }
+        return null;
+    }
+
+    private void captureMemorySample(ThreadSnapshot snapshot) {
+        try {
+            RuntimeMXBean runtime = ManagementFactory.getRuntimeMXBean();
+            snapshot.setSampleUptimeMillis(runtime.getUptime());
+            snapshot.setJvmStartTimeMillis(runtime.getStartTime());
+        } catch (UnsupportedOperationException | SecurityException e) {
+            logger.debug("JVM sample time unavailable", e);
+        }
+
+        try {
+            MemoryUsage heap = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
+            snapshot.setHeapUsedBytes(heap.getUsed());
+            snapshot.setHeapCommittedBytes(heap.getCommitted());
+            if (heap.getMax() >= 0) {
+                snapshot.setHeapMaxBytes(heap.getMax());
+            }
+        } catch (UnsupportedOperationException | SecurityException e) {
+            logger.debug("JVM heap usage unavailable", e);
+        }
     }
 
     private ChannelMetadataSnapshot buildChannelMetadata() {

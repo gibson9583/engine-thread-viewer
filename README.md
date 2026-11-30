@@ -14,6 +14,8 @@ Works in both administrators: the classic Swing Administrator and the
 ## Features
 
 - Live thread table with state, lifetime thread CPU time, blocked/waited counts, and stack traces
+- JVM heap used, committed, and max with recent usage history
+- Sortable per-thread heap allocation rate over the last sampling interval
 - Channel correlation using captured OIE thread contexts and deployed channel/connector metadata
 - Separate current execution, persistent channel ownership, and channel-management associations
 - Match explanations, connector metadata IDs, and saved/deployed channel name differences
@@ -143,6 +145,21 @@ Both viewers preserve details by thread ID, show an absent selected thread, and 
 association explanation with the displayed details. Full dump export keeps the existing jstack-style
 thread blocks. Swing exports use UTF-8 and publish a completed temporary file only after a successful
 write; replacing an existing file requires confirmation and an atomic filesystem move.
+
+## Interpreting memory
+
+**JVM heap** shows used, committed, and maximum Java heap memory for the engine. The history
+shows changes across recent captures, including drops after garbage collection.
+In Web Admin, **Sample every** sets the delay after each capture finishes (1–60 seconds,
+default 5). **Chart window** sets how much recent heap history to show (1–30 minutes,
+default 5). Edit a value and press Enter or leave the field to apply it. Web Admin remembers
+these controls in the same browser for each signed-in account and engine.
+**Allocation rate (MB/s)** shows how quickly each thread allocated objects between two successful
+captures, using 1,000,000 bytes per MB. Sort by this column to find allocation-heavy threads.
+Allocated objects can outlive the allocating thread and be shared across workers, so use the heap
+trend to investigate retention.
+The allocation column needs two compatible samples and is unavailable on JVMs where allocation
+measurement is unsupported or disabled.
 
 ## Thread Dump Export
 

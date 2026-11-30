@@ -21,15 +21,18 @@
 }
 @source "./plugin.jsx";
 
-/* Keep the host's controls, table typography and theme tokens. Only the dock's
-   sizing and accessible sort-button reset need plugin-specific rules. Scoped,
-   unlayered rules also work with hosts whose form rules are unlayered. */
+/* Keep the host's controls, table typography and theme tokens. */
 .thread-viewer-panel .thread-viewer-toolbar {
   flex: none;
   gap: 6px;
   padding: 6px 8px;
+  padding-inline-start: 13px; /* Match the dashboard dock tabs. */
   background: var(--bg2);
   font-size: 11px;
+}
+/* Reclaim the extra inset so the toolbar controls wrap at the same width. */
+.thread-viewer-panel .thread-viewer-toolbar > .sep {
+  margin-inline-start: 0;
 }
 .thread-viewer-toolbar select {
   width: auto;
@@ -48,6 +51,10 @@
 .thread-viewer-toolbar .thread-viewer-status {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+/* Match the dashboard channel row's content height, with density padding inherited from .dt. */
+.thread-viewer tbody td {
+  line-height: 19px;
 }
 .thread-viewer .thread-viewer-sort {
   appearance: none;
@@ -70,4 +77,135 @@
   outline: 2px solid var(--accent);
   outline-offset: -2px;
   border-radius: 2px;
+}
+
+.thread-viewer-panel .thread-viewer-heap {
+  container: thread-viewer-heap / inline-size;
+  flex: none;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg1);
+  color: var(--text-dim);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+/* Preserve a usable table viewport when the host dock has to scroll vertically. */
+.thread-viewer-heap + .thread-viewer-table-viewport {
+  min-block-size: 5rem;
+}
+.thread-viewer-heap-header, .thread-viewer-heap-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+.thread-viewer-heap-header {
+  min-block-size: 34px;
+  padding: 4px 8px;
+}
+.thread-viewer-heap-summary strong {
+  color: var(--text);
+}
+.thread-viewer-heap-controls {
+  min-inline-size: 0;
+  margin-inline-start: auto;
+}
+.thread-viewer-sampling {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: end;
+  align-items: flex-start;
+  gap: 4px 10px;
+  margin: 0;
+}
+.thread-viewer-sampling-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.thread-viewer-sampling-field > label {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.thread-viewer-sampling-field input[type="number"] {
+  inline-size: 4.5rem;
+  min-inline-size: 0;
+  block-size: 25px;
+  padding: 3px 5px;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+.thread-viewer-sampling-field input[type="number"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.thread-viewer-sampling-field input[type="number"][aria-invalid="true"] {
+  border-color: var(--err);
+}
+.thread-viewer-sampling-error {
+  color: var(--err);
+}
+.thread-viewer-heap-history {
+  margin: 0;
+  padding: 2px 8px 6px;
+}
+.thread-viewer-heap-plot {
+  display: flex;
+  gap: 8px;
+}
+.thread-viewer-heap-scale {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  justify-content: space-between;
+  text-align: end;
+}
+.thread-viewer-heap-series {
+  position: relative;
+  flex: 1 1 0;
+  min-inline-size: 0;
+  border-block: 1px solid var(--line);
+}
+.thread-viewer-heap-chart {
+  display: block;
+  inline-size: 100%;
+  block-size: 76px;
+}
+.thread-viewer-heap-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding-inline: 6px;
+  text-align: center;
+}
+.thread-viewer-heap-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  margin-top: 4px;
+}
+.thread-viewer-heap-used::before, .thread-viewer-heap-committed::before {
+  content: '';
+  display: inline-block;
+  width: 14px;
+  margin-inline-end: 5px;
+  vertical-align: middle;
+}
+.thread-viewer-heap-used::before { border-top: 2px solid var(--accent); }
+.thread-viewer-heap-committed::before { border-top: 2px dashed var(--text-dim); }
+
+@container thread-viewer-heap (max-width: 42rem) {
+  .thread-viewer-heap-controls {
+    flex-basis: 100%;
+    margin-inline-start: 0;
+  }
+  .thread-viewer-sampling {
+    justify-content: start;
+  }
+  .thread-viewer-heap-chart {
+    block-size: 60px;
+  }
 }

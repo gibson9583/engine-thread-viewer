@@ -17,6 +17,9 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import javax.swing.JButton;
 import javax.swing.JComboBox;
+import javax.swing.JLabel;
+import javax.swing.RowSorter;
+import javax.swing.SortOrder;
 import javax.swing.JTable;
 import javax.swing.JTextArea;
 import javax.swing.JViewport;
@@ -104,7 +107,63 @@ class ThreadViewerPanelTest {
             JTable table = field(panel, "table", JTable.class);
             assertEquals(1, table.getRowCount());
             assertEquals("Thread 2", table.getValueAt(0, 0));
-            assertEquals("Channel ownership", table.getValueAt(0, 9));
+            int association = table.getColumnModel().getColumnIndex("Association");
+            assertEquals("Channel ownership", table.getValueAt(0, association));
+        });
+    }
+
+    @Test
+    void memorySummaryAndSortableAllocationRatesHandleMissingData() throws Exception {
+        onEdt(() -> {
+            ThreadViewerPanel panel = new ThreadViewerPanel();
+            JTable table = field(panel, "table", JTable.class);
+            JLabel heapLabel = field(panel, "heapLabel", JLabel.class);
+            HeapTrend trend = field(panel, "heapTrend", HeapTrend.class);
+            int allocated = table.getColumnModel().getColumnIndex("Allocation rate (MB/s)");
+            long mb = 1_000_000;
+            long mib = 1024 * 1024;
+
+            var firstThread = thread(1, "channel", "Channel");
+            firstThread.setAllocatedBytes(mb);
+            var secondThread = thread(2, "channel", "Channel");
+            secondThread.setAllocatedBytes(2 * mb);
+            var first = snapshot(firstThread, secondThread);
+            first.setJvmStartTimeMillis(100L);
+            first.setSampleUptimeMillis(1_000L);
+            first.setHeapUsedBytes(128 * mib);
+            first.setHeapCommittedBytes(256 * mib);
+            first.setHeapMaxBytes(1024 * mib);
+            update(panel, first);
+            assertEquals("JVM heap   128.0 MiB used / 1.0 GiB max   |   256.0 MiB committed", heapLabel.getText());
+            assertTrue(trend.isVisible());
+            assertNull(table.getValueAt(0, allocated));
+
+            var firstLater = thread(1, "channel", "Channel");
+            firstLater.setAllocatedBytes(6 * mb);
+            var secondLater = thread(2, "channel", "Channel");
+            secondLater.setAllocatedBytes(32 * mb);
+            var next = snapshot(firstLater, secondLater);
+            next.setJvmStartTimeMillis(100L);
+            next.setSampleUptimeMillis(3_500L);
+            next.setHeapUsedBytes(130 * mib);
+            next.setHeapCommittedBytes(256 * mib);
+            update(panel, next);
+            assertTrue(heapLabel.getText().contains("— max"));
+            table.getRowSorter().setSortKeys(List.of(new RowSorter.SortKey(
+                    table.convertColumnIndexToModel(allocated), SortOrder.DESCENDING)));
+            var header = table.getTableHeader();
+            var allocationColumn = table.getColumnModel().getColumn(allocated);
+            var renderedHeader = header.getDefaultRenderer().getTableCellRendererComponent(
+                    table, allocationColumn.getHeaderValue(), false, false, -1, allocated);
+            assertTrue(allocationColumn.getMinWidth() >= renderedHeader.getPreferredSize().width);
+            assertEquals("Thread 2", table.getValueAt(0, 0));
+            assertEquals(12.0, table.getValueAt(0, allocated));
+            assertEquals(2.0, table.getValueAt(1, allocated));
+
+            update(panel, snapshot(thread(1, "channel", "Channel")));
+            assertEquals("JVM heap unavailable", heapLabel.getText());
+            assertFalse(trend.isVisible());
+            assertNull(table.getValueAt(0, allocated));
         });
     }
 

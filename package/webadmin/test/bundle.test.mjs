@@ -8,15 +8,25 @@ import { asList } from './wire-fixture.mjs';
 const compiled = readFileSync(new URL('../web/plugin.js', import.meta.url), 'utf8');
 const script = compiled.replace(/import \{ platform \} from "@oie\/web-shell";/, 'const platform = globalThis.platform;')
     .replace(/export \{\s*register\s*\};?\s*$/, '')
-    + '\nglobalThis.subject = { store, emit, ThreadViewerTab, ThreadRow, showDetail, copyText, normalizeSnapshot, buildThreadDump };';
+    + '\nglobalThis.subject = { store, emit, ThreadViewerTab, ThreadRow, showDetail, copyText, normalizeSnapshot, buildThreadDump, '
+    + 'fetchSnapshot, startMonitoring, stopMonitoring, resetSession, filteredThreads, HeapMemory, HeapTrend, '
+    + 'syncSamplingSettings, setSamplingSetting, SamplingField, register };';
 
-function fixture(widths = null) {
+function fixture(widths = null, preferences = new Map()) {
     const toasts = [], dialogs = [];
+    const state = new Map([['user', { id: 1 }]]);
+    const subscriptions = new Map();
+    const timers = new Map();
     const node = (type, props, ...children) => ({ type, props: props || {}, children: children.flat(),
         replaceChildren(...next) { this.children = next; } });
     const platform = {
-        React: { useReducer: () => [0, () => {}], useEffect: () => {}, createElement: node },
-        api: { asList },
+        React: { useReducer: () => [0, () => {}], useEffect: () => {}, useRef: () => ({ current: null }),
+            useMemo: compute => compute(), useState: value => [value, () => {}], useId: () => 'field-error',
+            createElement: node },
+        api: { asList, server: { id: async () => 'engine-a' } },
+        store: { getState: key => state.get(key), subscribe: (key, listener) => subscriptions.set(key, listener) },
+        registerDashboardTab() {},
+        router: { currentPath: () => '/dashboard' },
         ui: { h: (type, attrs, ...children) => {
             // The host DOM helper accepts h(tag, text/node/children) as well as
             // h(tag, attributes, ...children); JSX createElement does not.
@@ -30,10 +40,26 @@ function fixture(widths = null) {
         } }
     };
     const navigator = {};
-    const context = vm.createContext({ platform, navigator, localStorage: { getItem: () => widths },
-        document: { getElementById: () => ({}) }, Date, setTimeout, clearTimeout });
+    let nextTimer = 0;
+    const localStorage = {
+        getItem: key => key === 'thread-viewer.column-widths' ? widths : preferences.get(key) ?? null,
+        setItem: (key, value) => preferences.set(key, value)
+    };
+    const context = vm.createContext({ platform, navigator, localStorage,
+        document: { getElementById: () => ({}) }, Date,
+        setTimeout: (callback, delay) => {
+            timers.set(++nextTimer, { callback, delay });
+            return nextTimer;
+        },
+        clearTimeout: timer => timers.delete(timer)
+    });
     vm.runInContext(script, context);
-    return { ...context.subject, dialogs, toasts, navigator };
+    const setUser = user => {
+        state.set('user', user);
+        subscriptions.get('user')?.(user);
+    };
+    return { ...context.subject, dialogs, toasts, navigator, api: platform.api,
+        platform, timers, setUser, localStorage };
 }
 
 const raw = (name = 'Original', channelId = 'channel-1') => ({ timestamp: 1234,
@@ -69,7 +95,8 @@ test('compiled table exposes stable filter IDs, keyboard sorting and horizontal 
     assert.equal(channel.props.value, 'channel-1');
     assert.equal(collect(channel, n => n.type === 'option')[1].props.value, 'channel-1');
     assert.ok(collect(tree, n => n.type === 'button' && n.props['aria-label'] === 'Sort by Role').length);
-    assert.ok(collect(tree, n => n.props.className === 'flex-1 min-h-0 overflow-auto').length);
+    const viewport = collect(tree, n => n.props.className?.split(/\s+/).includes('thread-viewer-table-viewport'))[0];
+    assert.ok(viewport?.props.className.split(/\s+/).includes('overflow-auto'));
     const table = collect(tree, n => n.type === 'table')[0];
     assert.ok(Number.parseInt(table.props.style.minWidth, 10) > 1000);
     assert.equal(f.store.colWidths.name, 2000);
@@ -261,4 +288,205 @@ test('attribution details do not alter jstack export format', () => {
     assert.ok(dump.includes(s.threads[0].jstackDump));
     assert.doesNotMatch(dump, /Association:|Match reason:|Saved channel name:/);
     assert.match(dump, /Found 0 deadlocks/);
+});
+
+const MiB = 1024 ** 2;
+const MB = 1_000_000;
+
+function memorySample(uptime, allocatedBytes) {
+    const snapshot = raw();
+    return { ...snapshot, jvmStartTimeMillis: 1000, sampleUptimeMillis: uptime,
+        heapUsedBytes: 384 * MiB, heapCommittedBytes: 512 * MiB, heapMaxBytes: 1024 * MiB,
+        threads: [{ ...snapshot.threads[0], allocatedBytes }] };
+}
+
+test('a failed read retains the sample, and rates resume using elapsed time between successful reads', async () => {
+    const f = fixture();
+    f.store.monitoring = true;
+    f.api.get = async () => memorySample(5000, 10 * MB);
+    await f.fetchSnapshot();
+    const first = f.store.snapshot;
+    assert.equal(first.threads[0].allocatedMBPerSecond, null);
+
+    f.api.get = async () => { throw new Error('Engine temporarily unavailable'); };
+    await f.fetchSnapshot();
+    assert.equal(f.store.snapshot, first);
+    assert.equal(f.store.heapHistory.length, 1);
+    assert.match(f.store.error, /temporarily unavailable/);
+
+    f.api.get = async () => memorySample(13000, 30 * MB);
+    await f.fetchSnapshot();
+    assert.equal(f.store.snapshot.threads[0].allocatedMBPerSecond, 2.5);
+    assert.equal(textContent(collect(f.ThreadRow({ t: f.store.snapshot.threads[0] }), n => n.type === 'td')[3]), '2.50');
+    assert.equal(f.store.heapHistory.length, 2);
+    assert.equal(f.store.error, null);
+});
+
+test('stopped rates remain visible and earlier requests cannot mutate a new or reset session', async () => {
+    const f = fixture();
+    f.store.monitoring = true;
+    f.api.post = async () => true;
+    f.api.get = async () => memorySample(1000, 10 * MB);
+    await f.fetchSnapshot();
+    f.api.get = async () => memorySample(3000, 20 * MB);
+    await f.fetchSnapshot();
+
+    let finishOld;
+    f.api.get = () => new Promise(resolve => { finishOld = resolve; });
+    const oldCapture = f.fetchSnapshot();
+    f.stopMonitoring();
+    assert.equal(f.store.snapshot.threads[0].allocatedMBPerSecond, 5);
+    assert.equal(f.store.heapHistory.length, 2);
+
+    let finishNew;
+    f.api.get = () => new Promise(resolve => { finishNew = resolve; });
+    await f.startMonitoring();
+    assert.match(textContent(collect(f.ThreadRow({ t: f.store.snapshot.threads[0] }), n => n.type === 'td')[3]), /—/);
+    finishNew(memorySample(4500, 35 * MB));
+    await new Promise(setImmediate);
+    const newSample = f.store.snapshot;
+    assert.equal(newSample.sampleUptimeMillis, 4500);
+    assert.equal(newSample.threads[0].allocatedMBPerSecond, null);
+    assert.equal(f.store.heapHistory.length, 1);
+    finishOld(memorySample(4000, 30 * MB));
+    await oldCapture;
+    assert.equal(f.store.snapshot, newSample);
+
+    let finishReset;
+    f.api.get = () => new Promise(resolve => { finishReset = resolve; });
+    const resetCapture = f.fetchSnapshot();
+    f.resetSession();
+    finishReset(memorySample(5500, 50 * MB));
+    await resetCapture;
+    assert.equal(f.store.snapshot, null);
+    assert.equal(f.store.heapHistory.length, 0);
+    assert.equal(f.store.timer, null);
+});
+
+test('heap history always has a chart area and allocation sort keeps unavailable values last', () => {
+    const f = fixture();
+    const snapshot = f.normalizeSnapshot(memorySample(8000, 20 * MB));
+    const thread = snapshot.threads[0];
+    snapshot.threads = [thread, { ...thread, threadId: 91, allocatedMBPerSecond: 10 },
+        { ...thread, threadId: 92, allocatedMBPerSecond: 2 }];
+    f.store.snapshot = snapshot;
+    const history = [f.normalizeSnapshot(memorySample(1000, 0)), snapshot];
+    const heap = f.HeapMemory({ snapshot, history, retained: true });
+    assert.equal(heap.type, 'section');
+    assert.equal(heap.props['aria-label'], 'JVM heap');
+    assert.equal(collect(heap, n => n.type === 'details' || n.type === 'summary').length, 0);
+    const summary = textContent(heap.children[0]);
+    assert.match(summary, /384 MiB used.*512 MiB committed.*Last capture/);
+    assert.ok(summary.includes(`${new Intl.NumberFormat().format(1024)} MiB max`));
+    const chart = f.HeapTrend(heap.children[1].props);
+    assert.match(collect(chart, n => n.type === 'canvas')[0].props['aria-label'], /2 samples over 7 s/);
+    const legacy = f.HeapMemory({ snapshot: f.normalizeSnapshot(raw()), history: [] });
+    const legacyChart = f.HeapTrend(legacy.children[1].props);
+    assert.match(textContent(legacyChart), /Heap data unavailable/);
+    assert.equal(collect(legacyChart, n => n.type === 'canvas')[0].props['aria-hidden'], true);
+
+    const allocationSortButton = collect(f.ThreadViewerTab(), n => n.props['aria-label'] === 'Sort by Allocation rate (MB/s)')[0];
+    allocationSortButton.props.onClick();
+    assert.deepEqual(Array.from(f.filteredThreads(), t => t.threadId), [91, 92, 90]);
+    const sorted = f.ThreadViewerTab();
+    const headers = collect(sorted, n => n.type === 'th');
+    assert.ok(headers.every(n => n.props.scope === 'col'));
+    assert.equal(headers.filter(n => n.props['aria-sort'] !== undefined).length, 1);
+    const allocationSortHeader = headers.find(n => n.props['aria-sort'] === 'descending');
+    assert.ok(allocationSortHeader);
+    allocationSortHeader.children[0].props.onClick();
+    assert.deepEqual(Array.from(f.filteredThreads(), t => t.threadId), [92, 91, 90]);
+});
+
+test('sampling settings are saved independently by authenticated account and engine', async () => {
+    const preferences = new Map();
+    const original = fixture(null, preferences);
+    await original.syncSamplingSettings();
+    original.setSamplingSetting('intervalSeconds', 9);
+    original.setSamplingSetting('historyMinutes', 12);
+    const reload = fixture(null, preferences);
+    await reload.syncSamplingSettings();
+    assert.equal(reload.store.sampling.intervalSeconds, 9);
+    assert.equal(reload.store.sampling.historyMinutes, 12);
+
+    reload.register(reload.platform);
+    reload.setUser({ id: 1, firstName: 'Updated profile' });
+    assert.equal(reload.store.sampling.intervalSeconds, 9);
+    reload.setUser({ id: 2 });
+    await reload.syncSamplingSettings();
+    assert.equal(reload.store.sampling.intervalSeconds, 5);
+    reload.setSamplingSetting('intervalSeconds', 18);
+
+    const otherEngine = fixture(null, preferences);
+    otherEngine.api.server.id = async () => 'engine-b';
+    await otherEngine.syncSamplingSettings();
+    assert.equal(otherEngine.store.sampling.intervalSeconds, 5);
+    otherEngine.setSamplingSetting('historyMinutes', 20);
+    assert.equal(preferences.size, 3);
+    assert.equal(JSON.parse(preferences.get(reload.store.samplingKey)).intervalSeconds, 18);
+    assert.equal(JSON.parse(preferences.get(original.store.samplingKey)).intervalSeconds, 9);
+});
+
+test('unresolved engine ID cannot leak settings across sessions or overwrite saved values', async () => {
+    const preferences = new Map();
+    const f = fixture(null, preferences);
+    f.register(f.platform);
+    let finishIdentity;
+    f.api.server.id = () => new Promise(resolve => { finishIdentity = resolve; });
+    const first = f.syncSamplingSettings();
+    await Promise.resolve();
+    f.setSamplingSetting('intervalSeconds', 12);
+    f.setUser(null);
+    finishIdentity('engine-a');
+    await first;
+    assert.equal(preferences.size, 0);
+    assert.equal(f.store.sampling.intervalSeconds, 5);
+
+    f.setUser({ id: 1 });
+    f.api.server.id = async () => 'engine-a';
+    await f.syncSamplingSettings();
+    f.setSamplingSetting('historyMinutes', 20);
+    const reloaded = fixture(null, preferences);
+    const next = reloaded.syncSamplingSettings();
+    reloaded.setSamplingSetting('intervalSeconds', 15);
+    await next;
+    assert.equal(reloaded.store.sampling.historyMinutes, 20);
+    assert.equal(reloaded.store.sampling.intervalSeconds, 15);
+
+    const blocked = fixture();
+    blocked.localStorage.getItem = blocked.localStorage.setItem = () => { throw new Error('storage denied'); };
+    await blocked.syncSamplingSettings();
+    blocked.setSamplingSetting('historyMinutes', 11);
+    assert.equal(blocked.store.sampling.historyMinutes, 11);
+});
+
+test('numeric sampling input applies valid whole seconds and reschedules without overlapping a capture', async () => {
+    const f = fixture();
+    await f.syncSamplingSettings();
+    f.store.monitoring = true;
+    f.api.get = async () => memorySample(5000, 20 * MB);
+    await f.fetchSnapshot();
+    assert.deepEqual([...f.timers.values()].map(timer => timer.delay), [5000]);
+    const control = f.SamplingField({ name: 'intervalSeconds', label: 'Sample every', unit: 's', value: 5 });
+    const input = collect(control, n => n.type === 'input')[0];
+    assert.equal(input.props.type, 'number');
+    assert.equal(input.props.min, 1);
+    assert.equal(input.props.max, 60);
+    input.props.onBlur({ currentTarget: { validity: { valid: false }, valueAsNumber: 0 } });
+    assert.equal(f.store.sampling.intervalSeconds, 5);
+    input.props.onKeyDown({ key: 'Enter', currentTarget: { validity: { valid: true }, valueAsNumber: 15 } });
+    assert.deepEqual([...f.timers.values()].map(timer => timer.delay), [15000]);
+
+    let finish;
+    f.api.get = () => new Promise(resolve => { finish = resolve; });
+    const inFlight = f.fetchSnapshot();
+    f.setSamplingSetting('intervalSeconds', 1);
+    assert.equal(f.timers.size, 0);
+    finish(memorySample(15500, 41 * MB));
+    await inFlight;
+    assert.deepEqual([...f.timers.values()].map(timer => timer.delay), [1000]);
+    assert.equal(f.store.snapshot.threads[0].allocatedMBPerSecond, 2);
+    f.api.post = async () => null;
+    f.stopMonitoring();
+    assert.equal(f.timers.size, 0);
 });

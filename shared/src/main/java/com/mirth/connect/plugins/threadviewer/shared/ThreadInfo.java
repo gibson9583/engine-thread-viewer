@@ -18,6 +18,8 @@ public class ThreadInfo implements Serializable {
     private String threadGroup;
     private long cpuTimeNanos;
     private long userTimeNanos;
+    // Cumulative heap allocations for this JVM thread. Null when unavailable.
+    private Long allocatedBytes;
     private long blockedCount;
     private long blockedTimeMs;
     private long waitedCount;
@@ -57,6 +59,8 @@ public class ThreadInfo implements Serializable {
     public void setCpuTimeNanos(long cpuTimeNanos) { this.cpuTimeNanos = cpuTimeNanos; }
     public long getUserTimeNanos() { return userTimeNanos; }
     public void setUserTimeNanos(long userTimeNanos) { this.userTimeNanos = userTimeNanos; }
+    public Long getAllocatedBytes() { return allocatedBytes; }
+    public void setAllocatedBytes(Long allocatedBytes) { this.allocatedBytes = allocatedBytes; }
     public long getBlockedCount() { return blockedCount; }
     public void setBlockedCount(long blockedCount) { this.blockedCount = blockedCount; }
     public long getBlockedTimeMs() { return blockedTimeMs; }
