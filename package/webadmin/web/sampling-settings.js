@@ -38,9 +38,16 @@ function versionedEdit(tick, value) {
 
 // Reserve an order when the user acts, independently of when the engine is
 // identified. Promotions between storage areas and retries reuse this record.
-export function samplingEdit(value) {
-    rememberTick(readSavedValue(EDIT_CLOCK_KEY));
+export function samplingEdit(value, stage) {
+    const shared = readSavedValue(EDIT_CLOCK_KEY);
+    rememberTick(shared);
     const tick = lastEdit = Math.max(Date.now(), lastEdit + 1);
+    // An absent local clock can mean that another tab is reserving edits in
+    // IndexedDB. Freeing space must not start a second independent clock.
+    if (!Number.isSafeInteger(shared) && typeof indexedDB !== 'undefined') {
+        stage(versionedEdit(tick, value));
+        return reserveOverflowEdit(tick, value);
+    }
     try {
         localStorage.setItem(EDIT_CLOCK_KEY, String(tick));
         return versionedEdit(tick, value);
@@ -128,7 +135,14 @@ function openSamplingDatabase() {
     if (!database) {
         database = new Promise((resolve, reject) => {
             const request = indexedDB.open('thread-viewer-sampling', 1);
-            request.onupgradeneeded = () => request.result.createObjectStore('fields');
+            request.onupgradeneeded = () => {
+                request.result.createObjectStore('fields');
+                // On a new database there are no fallback reservations. Use
+                // the synchronous clock if this origin can allocate its key.
+                try {
+                    if (localStorage.getItem(EDIT_CLOCK_KEY) === null) localStorage.setItem(EDIT_CLOCK_KEY, String(Date.now()));
+                } catch { /* A full origin will use the IndexedDB clock. */ }
+            };
             request.onerror = () => reject(request.error);
             request.onsuccess = () => {
                 const db = request.result;
@@ -141,42 +155,52 @@ function openSamplingDatabase() {
     return database;
 }
 
+function readOverflowClock(fields, useClock) {
+    const read = fields.get(EDIT_CLOCK_KEY);
+    read.onsuccess = () => {
+        if (Number.isSafeInteger(read.result)) {
+            useClock(read.result);
+            return;
+        }
+        // Migrate older databases which have field records but no clock.
+        const existing = fields.getAll();
+        existing.onsuccess = () => {
+            let floor = 0;
+            for (const record of existing.result) {
+                if (/^\d{16}-\d+$/.test(record?.version)) floor = Math.max(floor, Number(record.version.slice(0, 16)));
+            }
+            useClock(floor);
+        };
+    };
+}
+
 async function reserveOverflowEdit(tick, value) {
     const db = await openSamplingDatabase();
+    // Opening a brand-new database may just have initialized the local clock.
+    // Replacing its value can still fail if its storage area is full.
+    const shared = readSavedValue(EDIT_CLOCK_KEY);
+    if (Number.isSafeInteger(shared)) {
+        try {
+            // Another tab may have acted during the open. Retain the order
+            // captured before the await and never lower its shared clock.
+            localStorage.setItem(EDIT_CLOCK_KEY, String(Math.max(tick, shared)));
+            rememberTick(tick);
+            return versionedEdit(tick, value);
+        } catch { /* Reserve against the durable fallback clock below. */ }
+    }
     if (db) {
         try {
             tick = await new Promise((resolve, reject) => {
                 const tx = db.transaction('fields', 'readwrite');
                 const fields = tx.objectStore('fields');
-                const read = fields.get(EDIT_CLOCK_KEY);
-                const reserve = floor => {
+                readOverflowClock(fields, floor => {
                     tick = Math.max(tick, floor + 1);
                     fields.put(tick, EDIT_CLOCK_KEY);
-                };
-                read.onsuccess = () => {
-                    if (Number.isSafeInteger(read.result)) {
-                        reserve(read.result);
-                        return;
-                    }
-                    // Older releases wrote field records without a clock.
-                    const existing = fields.getAll();
-                    existing.onsuccess = () => {
-                        let floor = 0;
-                        for (const record of existing.result) {
-                            if (/^\d{16}-\d+$/.test(record?.version)) {
-                                floor = Math.max(floor, Number(record.version.slice(0, 16)));
-                            }
-                        }
-                        reserve(floor);
-                    };
-                };
+                });
                 tx.oncomplete = () => resolve(tick);
                 tx.onabort = () => reject(tx.error);
             });
             rememberTick(tick);
-            try {
-                if (readSavedValue(EDIT_CLOCK_KEY) < tick) localStorage.setItem(EDIT_CLOCK_KEY, String(tick));
-            } catch { /* IndexedDB owns this reservation while localStorage is full. */ }
         } catch { /* Both stores may be unavailable. Keep the original action for Retry save. */ }
     }
     return versionedEdit(tick, value);
@@ -200,6 +224,10 @@ export async function overflowSamplingRecord(key, name, edit, clearThrough) {
                     rememberTick(Number(saved.version.slice(0, 16)));
                 }
                 if (edit && (!record || edit.version > record.version)) {
+                    // A local clock can fit even when the field does not.
+                    // Keep the fallback floor current for future reservations.
+                    const tick = Number(edit.version.slice(0, 16));
+                    readOverflowClock(fields, floor => fields.put(Math.max(floor, tick), EDIT_CLOCK_KEY));
                     fields.put(edit, fieldKey);
                     record = edit;
                 } else if (clearThrough && record && record.version <= clearThrough) {

@@ -594,9 +594,14 @@ function rememberTick(tick) {
 function versionedEdit(tick, value) {
   return { version: String(tick).padStart(16, "0") + "-" + value, value };
 }
-function samplingEdit(value) {
-  rememberTick(readSavedValue(EDIT_CLOCK_KEY));
+function samplingEdit(value, stage) {
+  const shared = readSavedValue(EDIT_CLOCK_KEY);
+  rememberTick(shared);
   const tick = lastEdit = Math.max(Date.now(), lastEdit + 1);
+  if (!Number.isSafeInteger(shared) && typeof indexedDB !== "undefined") {
+    stage(versionedEdit(tick, value));
+    return reserveOverflowEdit(tick, value);
+  }
   try {
     localStorage.setItem(EDIT_CLOCK_KEY, String(tick));
     return versionedEdit(tick, value);
@@ -669,7 +674,13 @@ function openSamplingDatabase() {
   if (!database) {
     database = new Promise((resolve, reject) => {
       const request = indexedDB.open("thread-viewer-sampling", 1);
-      request.onupgradeneeded = () => request.result.createObjectStore("fields");
+      request.onupgradeneeded = () => {
+        request.result.createObjectStore("fields");
+        try {
+          if (localStorage.getItem(EDIT_CLOCK_KEY) === null) localStorage.setItem(EDIT_CLOCK_KEY, String(Date.now()));
+        } catch {
+        }
+      };
       request.onerror = () => reject(request.error);
       request.onsuccess = () => {
         const db = request.result;
@@ -689,42 +700,47 @@ function openSamplingDatabase() {
   }
   return database;
 }
+function readOverflowClock(fields, useClock) {
+  const read = fields.get(EDIT_CLOCK_KEY);
+  read.onsuccess = () => {
+    if (Number.isSafeInteger(read.result)) {
+      useClock(read.result);
+      return;
+    }
+    const existing = fields.getAll();
+    existing.onsuccess = () => {
+      let floor = 0;
+      for (const record of existing.result) {
+        if (/^\d{16}-\d+$/.test(record?.version)) floor = Math.max(floor, Number(record.version.slice(0, 16)));
+      }
+      useClock(floor);
+    };
+  };
+}
 async function reserveOverflowEdit(tick, value) {
   const db = await openSamplingDatabase();
+  const shared = readSavedValue(EDIT_CLOCK_KEY);
+  if (Number.isSafeInteger(shared)) {
+    try {
+      localStorage.setItem(EDIT_CLOCK_KEY, String(Math.max(tick, shared)));
+      rememberTick(tick);
+      return versionedEdit(tick, value);
+    } catch {
+    }
+  }
   if (db) {
     try {
       tick = await new Promise((resolve, reject) => {
         const tx = db.transaction("fields", "readwrite");
         const fields = tx.objectStore("fields");
-        const read = fields.get(EDIT_CLOCK_KEY);
-        const reserve = (floor) => {
+        readOverflowClock(fields, (floor) => {
           tick = Math.max(tick, floor + 1);
           fields.put(tick, EDIT_CLOCK_KEY);
-        };
-        read.onsuccess = () => {
-          if (Number.isSafeInteger(read.result)) {
-            reserve(read.result);
-            return;
-          }
-          const existing = fields.getAll();
-          existing.onsuccess = () => {
-            let floor = 0;
-            for (const record of existing.result) {
-              if (/^\d{16}-\d+$/.test(record?.version)) {
-                floor = Math.max(floor, Number(record.version.slice(0, 16)));
-              }
-            }
-            reserve(floor);
-          };
-        };
+        });
         tx.oncomplete = () => resolve(tick);
         tx.onabort = () => reject(tx.error);
       });
       rememberTick(tick);
-      try {
-        if (readSavedValue(EDIT_CLOCK_KEY) < tick) localStorage.setItem(EDIT_CLOCK_KEY, String(tick));
-      } catch {
-      }
     } catch {
     }
   }
@@ -748,6 +764,8 @@ async function overflowSamplingRecord(key, name, edit, clearThrough) {
           rememberTick(Number(saved.version.slice(0, 16)));
         }
         if (edit && (!record || edit.version > record.version)) {
+          const tick = Number(edit.version.slice(0, 16));
+          readOverflowClock(fields, (floor) => fields.put(Math.max(floor, tick), EDIT_CLOCK_KEY));
           fields.put(edit, fieldKey);
           record = edit;
         } else if (clearThrough && record && record.version <= clearThrough) {
@@ -1035,6 +1053,7 @@ var MAX_SETTINGS_RETRY_MS = 6e4;
 var store = {
   monitoring: false,
   starting: false,
+  deactivating: null,
   snapshot: null,
   // last normalized snapshot — retained after Stop
   allocationBaseline: null,
@@ -1248,7 +1267,10 @@ function setSamplingSetting(name, value, session = activeSamplingSession()) {
     const record = persistSamplingEdit(session, key, name, edit, key && key !== session.pendingKey ? edit.version : null);
     applySamplingSettings({ ...store.sampling, [name]: record.value });
   };
-  const action = samplingEdit(value);
+  const action = samplingEdit(value, (provisional) => {
+    store.samplingEdits[name] = provisional;
+    localSamplingRecord(samplingWriteKey(session), name, provisional);
+  });
   if (action instanceof Promise) {
     store.samplingReservations[name] = action;
     store.samplingSaveState[name] = "saving";
@@ -1286,6 +1308,7 @@ function invalidateSampleRequests() {
 }
 function resetSession() {
   invalidateSampleRequests();
+  store.deactivating = null;
   store.monitoring = false;
   store.starting = false;
   store.synced = false;
@@ -1356,6 +1379,10 @@ async function startMonitoring() {
   store.starting = true;
   emit();
   try {
+    if (store.deactivating) {
+      await store.deactivating;
+      if (generation !== store.samplingGeneration) return;
+    }
     await api.post(EXT + "/activate");
     if (generation !== store.samplingGeneration) return;
     store.monitoring = true;
@@ -1380,9 +1407,13 @@ function stopMonitoring() {
   if (!store.monitoring) return;
   store.monitoring = false;
   invalidateSampleRequests();
-  emit();
-  api.post(EXT + "/deactivate").catch(() => {
+  const stopping = api.post(EXT + "/deactivate").catch(() => {
   });
+  store.deactivating = stopping;
+  void stopping.then(() => {
+    if (store.deactivating === stopping) store.deactivating = null;
+  });
+  emit();
 }
 async function syncWithServer() {
   if (store.synced) return;

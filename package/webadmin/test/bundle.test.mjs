@@ -421,6 +421,32 @@ test('an interrupted restart retains the chart until the first successful replac
     assert.equal(f.store.snapshot.threads[0].allocatedMBPerSecond, null);
 });
 
+test('restart waits for an outstanding stop and drops a queued start after sign-out', async () => {
+    for (const outcome of ['success', 'failure', 'sign-out']) {
+        const f = fixture();
+        f.store.monitoring = true;
+        const calls = [];
+        let finishStop;
+        f.api.post = path => {
+            calls.push(path);
+            if (path.endsWith('/deactivate')) return new Promise((resolve, reject) => {
+                finishStop = () => outcome === 'failure' ? reject(new Error('Disconnected')) : resolve();
+            });
+            return Promise.resolve(true);
+        };
+        f.api.get = async () => wireSample(1000, MB);
+        f.stopMonitoring();
+        const restart = f.startMonitoring();
+        await f.startMonitoring();
+        assert.deepEqual(calls, ['/extensions/threadviewer/deactivate']);
+        if (outcome === 'sign-out') f.resetSession();
+        finishStop();
+        await restart;
+        assert.equal(f.store.monitoring, outcome !== 'sign-out');
+        assert.equal(calls.filter(path => path.endsWith('/activate')).length, outcome === 'sign-out' ? 0 : 1);
+    }
+});
+
 test('heap history always has a chart area and allocation sort keeps unavailable values last', () => {
     const f = fixture();
     const snapshot = f.normalizeSnapshot(memorySample(8000, 20 * MB));
@@ -747,6 +773,35 @@ test('engine identification keeps a staged or restored default visibly pending u
     assert.equal(warning(restored), false);
 });
 
+test('an already-open tab keeps using the fallback clock after localStorage becomes writable', async () => {
+    const prefs = new Map(), db = new IDBFactory();
+    let now = 1700000000000, full = true;
+    const clock = class extends Date { static now() { return now; } };
+    const open = () => {
+        const viewer = fixture(null, prefs, clock, db);
+        const write = viewer.localStorage.setItem;
+        viewer.localStorage.setItem = (key, value) => {
+            if (full) throw new Error('Quota exceeded');
+            write(key, value);
+        };
+        return viewer;
+    };
+    const first = open(), peer = open();
+    await Promise.all([first.syncSamplingSettings(), peer.syncSamplingSettings()]);
+    for (const value of [17, 28, 29]) {
+        first.setSamplingSetting('intervalSeconds', value);
+        await waitForSamplingSave(first);
+    }
+    now -= 120000;
+    full = false;
+    peer.setSamplingSetting('intervalSeconds', 13);
+    await waitForSamplingSave(peer);
+    const reopen = open();
+    await reopen.syncSamplingSettings();
+    assert.equal(peer.store.sampling.intervalSeconds, 13);
+    assert.equal(reopen.store.sampling.intervalSeconds, 13);
+});
+
 test('an identified login saves across reload and logout while a fresh identity request is delayed', async () => {
     const prefs = new Map(), tabData = new Map();
     const tab = { getItem: key => tabData.get(key) ?? null, setItem: (key, value) => tabData.set(key, value) };
@@ -773,6 +828,29 @@ test('an identified login saves across reload and logout while a fresh identity 
     const original = open();
     await original.syncSamplingSettings();
     assert.equal(original.store.sampling.intervalSeconds, 37);
+});
+
+test('the first reservation migrates field versions saved before the fallback clock existed', async () => {
+    const db = new IDBFactory();
+    await new Promise((resolve, reject) => {
+        const request = db.open('thread-viewer-sampling', 1);
+        request.onupgradeneeded = () => {
+            const fields = request.result.createObjectStore('fields');
+            fields.put({ version: '0001900000000000-31', value: 31 },
+                ['thread-viewer.sampling:["engine-a","1"]', 'intervalSeconds']);
+        };
+        request.onsuccess = () => { request.result.close(); resolve(); };
+        request.onerror = () => reject(request.error);
+    });
+    const clock = class extends Date { static now() { return 1700000000000; } };
+    const f = fixture(null, new Map(), clock, db);
+    f.localStorage.setItem = () => { throw new Error('Quota exceeded'); };
+    f.setSamplingSetting('intervalSeconds', 17);
+    await f.syncSamplingSettings();
+    await waitForSamplingSave(f);
+    const reopened = fixture(null, new Map(), clock, db);
+    await reopened.syncSamplingSettings();
+    assert.equal(reopened.store.sampling.intervalSeconds, 17);
 });
 
 test('unavailable browser storage reports the unsaved preference and retries the original edit', async () => {

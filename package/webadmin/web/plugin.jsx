@@ -72,6 +72,7 @@ const MAX_SETTINGS_RETRY_MS = 60_000;
 const store = {
     monitoring: false,
     starting: false,
+    deactivating: null,
     snapshot: null,        // last normalized snapshot — retained after Stop
     allocationBaseline: null,
     heapHistory: [],
@@ -304,7 +305,12 @@ function setSamplingSetting(name, value, session = activeSamplingSession()) {
         const record = persistSamplingEdit(session, key, name, edit, key && key !== session.pendingKey ? edit.version : null);
         applySamplingSettings({ ...store.sampling, [name]: record.value });
     };
-    const action = samplingEdit(value);
+    // If the local clock is missing, retain the action synchronously wherever
+    // there is room while IndexedDB assigns its final order.
+    const action = samplingEdit(value, provisional => {
+        store.samplingEdits[name] = provisional;
+        localSamplingRecord(samplingWriteKey(session), name, provisional);
+    });
     if (action instanceof Promise) {
         store.samplingReservations[name] = action;
         store.samplingSaveState[name] = 'saving';
@@ -345,6 +351,7 @@ function invalidateSampleRequests() {
 
 function resetSession() {
     invalidateSampleRequests();
+    store.deactivating = null;
     store.monitoring = false;
     store.starting = false;
     store.synced = false;
@@ -421,6 +428,10 @@ async function startMonitoring() {
     store.starting = true;
     emit();
     try {
+        if (store.deactivating) {
+            await store.deactivating;
+            if (generation !== store.samplingGeneration) return;
+        }
         await api.post(EXT + '/activate');
         if (generation !== store.samplingGeneration) return;
         store.monitoring = true;
@@ -446,10 +457,14 @@ function stopMonitoring() {
     if (!store.monitoring) return;
     store.monitoring = false;
     invalidateSampleRequests();
+    // A new Start must reach the engine after this Stop. Keep the retained
+    // snapshot available while the request is in flight.
+    const stopping = api.post(EXT + '/deactivate').catch(() => {});
+    store.deactivating = stopping;
+    void stopping.then(() => {
+        if (store.deactivating === stopping) store.deactivating = null;
+    });
     emit();
-    // Fire-and-forget, Swing parity (deactivate failure is expected when
-    // disconnecting) — the last snapshot is retained for browsing/export.
-    api.post(EXT + '/deactivate').catch(() => { /* ignore */ });
 }
 
 /* Pick up a monitoring session already active on the engine (left running,
