@@ -530,6 +530,51 @@ class ThreadViewerPanelTest {
         }
     }
 
+    @Test
+    void anUnconfirmedStopCanBeRetriedWhileTheLastCaptureRemainsAvailable() throws Exception {
+        var panel = new AtomicReference<ThreadViewerPanel>();
+        var captured = new CountDownLatch(1);
+        var failed = new CountDownLatch(1);
+        var stopped = new CountDownLatch(1);
+        var attempts = new AtomicInteger();
+        var api = new ThreadViewerPanel.SnapshotApi() {
+            @Override public void activate() {}
+            @Override public void deactivate() throws IOException {
+                if (attempts.incrementAndGet() == 1) throw new IOException("Connection lost");
+            }
+            @Override public ThreadSnapshot fetchSnapshot() { return snapshot(thread(1, "channel", "Channel")); }
+        };
+        try {
+            onEdt(() -> {
+                var viewer = new ThreadViewerPanel(api);
+                panel.set(viewer);
+                field(viewer, "table", JTable.class).getModel().addTableModelListener(e -> captured.countDown());
+                field(viewer, "statusLabel", JLabel.class).addPropertyChangeListener("text", event -> {
+                    String message = (String) event.getNewValue();
+                    if (message.contains("has not confirmed")) failed.countDown();
+                    if (message.startsWith("Monitoring stopped.")) stopped.countDown();
+                });
+                viewer.activateMonitoring();
+            });
+            assertTrue(captured.await(3, TimeUnit.SECONDS));
+            onEdt(() -> panel.get().deactivateMonitoring());
+            assertTrue(failed.await(3, TimeUnit.SECONDS));
+            onEdt(() -> {
+                JButton retry = field(panel.get(), "retryStopBtn", JButton.class);
+                assertTrue(retry.isVisible());
+                assertTrue(field(panel.get(), "exportBtn", JButton.class).isEnabled());
+                assertEquals(1, field(panel.get(), "table", JTable.class).getRowCount());
+                retry.doClick(0);
+                retry.doClick(0);
+            });
+            assertTrue(stopped.await(3, TimeUnit.SECONDS));
+            assertEquals(2, attempts.get());
+            onEdt(() -> assertFalse(field(panel.get(), "retryStopBtn", JButton.class).isVisible()));
+        } finally {
+            if (panel.get() != null) onEdt(() -> panel.get().deactivateMonitoring());
+        }
+    }
+
     private static void update(ThreadViewerPanel panel, ThreadSnapshot snapshot) throws Exception {
         Method method = ThreadViewerPanel.class.getDeclaredMethod("updateUI", ThreadSnapshot.class);
         method.setAccessible(true);

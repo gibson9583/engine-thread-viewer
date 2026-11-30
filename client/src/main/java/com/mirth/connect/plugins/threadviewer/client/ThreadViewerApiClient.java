@@ -27,7 +27,7 @@ public final class ThreadViewerApiClient {
 
     private ThreadViewerApiClient() {}
 
-    private static ThreadViewerServletInterface getServlet() {
+    static ThreadViewerServletInterface getServlet() {
         return PlatformUI.MIRTH_FRAME.mirthClient
                 .getServlet(ThreadViewerServletInterface.class);
     }

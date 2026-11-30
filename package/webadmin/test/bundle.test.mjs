@@ -447,6 +447,33 @@ test('restart waits for an outstanding stop and drops a queued start after sign-
     }
 });
 
+test('an interrupted stop retains the snapshot and offers an idempotent retry', async () => {
+    const f = fixture();
+    f.store.monitoring = true;
+    f.api.get = async () => wireSample(1000, MB);
+    await f.fetchSnapshot();
+    const snapshot = f.store.snapshot;
+    let attempts = 0;
+    f.api.post = async () => { if (++attempts === 1) throw new Error('Connection lost'); };
+    f.stopMonitoring();
+    assert.match(textContent(f.ThreadViewerTab()), /Stopping monitoring on the engine/);
+    await f.store.deactivating;
+    assert.equal(f.store.monitoring, false);
+    assert.equal(f.store.snapshot, snapshot);
+    const tab = f.ThreadViewerTab();
+    assert.match(textContent(tab), /engine has not confirmed the stop/);
+    const retry = collect(tab, n => n.type === 'button' && n.children.includes('Retry stop'))[0];
+    retry.props.onClick();
+    retry.props.onClick();
+    await f.store.deactivating;
+    assert.equal(attempts, 2);
+    assert.match(textContent(f.ThreadViewerTab()), /Monitoring stopped/);
+    assert.doesNotMatch(textContent(f.ThreadViewerTab()), /Retry stop/);
+    await f.startMonitoring();
+    retry.props.onClick();
+    assert.equal(f.store.monitoring, true);
+});
+
 test('heap history always has a chart area and allocation sort keeps unavailable values last', () => {
     const f = fixture();
     const snapshot = f.normalizeSnapshot(memorySample(8000, 20 * MB));

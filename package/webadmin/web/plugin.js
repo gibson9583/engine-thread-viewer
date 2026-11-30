@@ -1054,6 +1054,7 @@ var store = {
   monitoring: false,
   starting: false,
   deactivating: null,
+  stopUnconfirmed: false,
   snapshot: null,
   // last normalized snapshot — retained after Stop
   allocationBaseline: null,
@@ -1309,6 +1310,7 @@ function invalidateSampleRequests() {
 function resetSession() {
   invalidateSampleRequests();
   store.deactivating = null;
+  store.stopUnconfirmed = false;
   store.monitoring = false;
   store.starting = false;
   store.synced = false;
@@ -1386,6 +1388,7 @@ async function startMonitoring() {
     await api.post(EXT + "/activate");
     if (generation !== store.samplingGeneration) return;
     store.monitoring = true;
+    store.stopUnconfirmed = false;
     store.error = null;
     store.notInstalledStatus = null;
     fetchSnapshot();
@@ -1404,15 +1407,17 @@ async function startMonitoring() {
   }
 }
 function stopMonitoring() {
-  if (!store.monitoring) return;
+  if (store.deactivating || store.starting || !store.monitoring && !store.stopUnconfirmed) return;
   store.monitoring = false;
   invalidateSampleRequests();
-  const stopping = api.post(EXT + "/deactivate").catch(() => {
-  });
+  const finish = (unconfirmed) => {
+    if (store.deactivating !== stopping) return;
+    store.deactivating = null;
+    store.stopUnconfirmed = unconfirmed;
+    emit();
+  };
+  const stopping = api.post(EXT + "/deactivate").then(() => finish(false), () => finish(true));
   store.deactivating = stopping;
-  void stopping.then(() => {
-    if (store.deactivating === stopping) store.deactivating = null;
-  });
   emit();
 }
 async function syncWithServer() {
@@ -1854,6 +1859,7 @@ function ThreadViewerTab() {
     [heapHistory, sampling.historyMinutes]
   );
   const saveStates = Object.values(store.samplingSaveState);
+  const controlGeneration = store.samplingGeneration;
   const awaitingEngine = !store.samplingSession?.verifiedKey && (Object.keys(store.samplingEdits).length > 0 || Object.keys(store.samplingReservations).length > 0);
   const settingsControl = /* @__PURE__ */ React.createElement("div", { key: samplingUserId(), className: "thread-viewer-sampling" }, /* @__PURE__ */ React.createElement(SamplingField, { name: "intervalSeconds", label: "Sample every", unit: "s", value: sampling.intervalSeconds }), /* @__PURE__ */ React.createElement(SamplingField, { name: "historyMinutes", label: "Chart window", unit: "min", value: sampling.historyMinutes }));
   const setFilter = (key, value) => {
@@ -1881,7 +1887,13 @@ function ThreadViewerTab() {
     filters.association
   ])].filter(Boolean);
   let status;
-  if (monitoring) {
+  if (starting) {
+    status = "Starting monitoring\u2026";
+  } else if (store.deactivating) {
+    status = "Stopping monitoring on the engine\u2026";
+  } else if (store.stopUnconfirmed) {
+    status = "Local polling stopped. The engine has not confirmed the stop.";
+  } else if (monitoring) {
     status = snapshot ? `Threads: ${snapshot.totalThreadCount}  |  Daemon: ${snapshot.daemonThreadCount}  |  Peak: ${snapshot.peakThreadCount}` : "Starting\u2026";
     if (error) status = "Error: " + error;
   } else {
@@ -1984,7 +1996,9 @@ function ThreadViewerTab() {
     },
     /* @__PURE__ */ React.createElement("option", { value: "" }, "All Associations"),
     associations.map((kind) => /* @__PURE__ */ React.createElement("option", { key: kind, value: kind }, associationLabel(kind)))
-  ), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn btn-sm", onClick: clearFilters }, "Clear Filters")), /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-diagnostics" }, awaitingEngine && /* @__PURE__ */ React.createElement("span", { role: "status" }, "Keep this tab open and stay signed in until the engine is identified. Signing out will discard these sampling changes."), saveStates.includes("unsaved") ? /* @__PURE__ */ React.createElement("span", { role: "status" }, "Browser storage could not save your sampling preferences.", " ", /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn", onClick: retrySamplingSave }, "Retry save")) : saveStates.includes("saving") && /* @__PURE__ */ React.createElement("span", { role: "status" }, "Saving sampling preferences\u2026"), snapshot && snapshot.deadlockDetected && /* @__PURE__ */ React.createElement("span", { role: "alert", className: "text-err font-bold" }, "DEADLOCK DETECTED"), /* @__PURE__ */ React.createElement("span", { role: "status", className: "thread-viewer-status " + (error && monitoring ? "text-err" : "text-text-faint") }, status)), /* @__PURE__ */ React.createElement(
+  ), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn btn-sm", onClick: clearFilters }, "Clear Filters")), /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-diagnostics" }, awaitingEngine && /* @__PURE__ */ React.createElement("span", { role: "status" }, "Keep this tab open and stay signed in until the engine is identified. Signing out will discard these sampling changes."), saveStates.includes("unsaved") ? /* @__PURE__ */ React.createElement("span", { role: "status" }, "Browser storage could not save your sampling preferences.", " ", /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn", onClick: retrySamplingSave }, "Retry save")) : saveStates.includes("saving") && /* @__PURE__ */ React.createElement("span", { role: "status" }, "Saving sampling preferences\u2026"), snapshot && snapshot.deadlockDetected && /* @__PURE__ */ React.createElement("span", { role: "alert", className: "text-err font-bold" }, "DEADLOCK DETECTED"), /* @__PURE__ */ React.createElement("span", { role: "status", className: "thread-viewer-status " + (error && monitoring || store.stopUnconfirmed ? "text-err" : "text-text-faint") }, status), store.stopUnconfirmed && !starting && !store.deactivating && /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn btn-sm", onClick: () => {
+    if (store.stopUnconfirmed && store.samplingGeneration === controlGeneration) stopMonitoring();
+  } }, "Retry stop")), /* @__PURE__ */ React.createElement(
     HeapMemory,
     {
       snapshot,

@@ -73,6 +73,7 @@ const store = {
     monitoring: false,
     starting: false,
     deactivating: null,
+    stopUnconfirmed: false,
     snapshot: null,        // last normalized snapshot — retained after Stop
     allocationBaseline: null,
     heapHistory: [],
@@ -352,6 +353,7 @@ function invalidateSampleRequests() {
 function resetSession() {
     invalidateSampleRequests();
     store.deactivating = null;
+    store.stopUnconfirmed = false;
     store.monitoring = false;
     store.starting = false;
     store.synced = false;
@@ -435,6 +437,7 @@ async function startMonitoring() {
         await api.post(EXT + '/activate');
         if (generation !== store.samplingGeneration) return;
         store.monitoring = true;
+        store.stopUnconfirmed = false;
         store.error = null;
         store.notInstalledStatus = null;
         fetchSnapshot();
@@ -454,16 +457,19 @@ async function startMonitoring() {
 }
 
 function stopMonitoring() {
-    if (!store.monitoring) return;
+    if (store.deactivating || store.starting || (!store.monitoring && !store.stopUnconfirmed)) return;
     store.monitoring = false;
     invalidateSampleRequests();
     // A new Start must reach the engine after this Stop. Keep the retained
     // snapshot available while the request is in flight.
-    const stopping = api.post(EXT + '/deactivate').catch(() => {});
+    const finish = unconfirmed => {
+        if (store.deactivating !== stopping) return;
+        store.deactivating = null;
+        store.stopUnconfirmed = unconfirmed;
+        emit();
+    };
+    const stopping = api.post(EXT + '/deactivate').then(() => finish(false), () => finish(true));
     store.deactivating = stopping;
-    void stopping.then(() => {
-        if (store.deactivating === stopping) store.deactivating = null;
-    });
     emit();
 }
 
@@ -951,6 +957,7 @@ function ThreadViewerTab() {
     const visibleHeapHistory = React.useMemo(() => heapHistoryWithin(heapHistory, sampling.historyMinutes),
         [heapHistory, sampling.historyMinutes]);
     const saveStates = Object.values(store.samplingSaveState);
+    const controlGeneration = store.samplingGeneration;
     const awaitingEngine = !store.samplingSession?.verifiedKey &&
         (Object.keys(store.samplingEdits).length > 0 || Object.keys(store.samplingReservations).length > 0);
     const settingsControl = (
@@ -988,7 +995,13 @@ function ThreadViewerTab() {
 
     // Status line — Swing statusLabel parity.
     let status;
-    if (monitoring) {
+    if (starting) {
+        status = 'Starting monitoring…';
+    } else if (store.deactivating) {
+        status = 'Stopping monitoring on the engine…';
+    } else if (store.stopUnconfirmed) {
+        status = 'Local polling stopped. The engine has not confirmed the stop.';
+    } else if (monitoring) {
         status = snapshot
             ? `Threads: ${snapshot.totalThreadCount}  |  Daemon: ${snapshot.daemonThreadCount}  |  Peak: ${snapshot.peakThreadCount}`
             : 'Starting…';
@@ -1073,7 +1086,11 @@ function ThreadViewerTab() {
                 {snapshot && snapshot.deadlockDetected && (
                     <span role="alert" className="text-err font-bold">DEADLOCK DETECTED</span>
                 )}
-                <span role="status" className={'thread-viewer-status ' + (error && monitoring ? 'text-err' : 'text-text-faint')}>{status}</span>
+                <span role="status" className={'thread-viewer-status ' + ((error && monitoring) || store.stopUnconfirmed ? 'text-err' : 'text-text-faint')}>{status}</span>
+                {store.stopUnconfirmed && !starting && !store.deactivating &&
+                    <button type="button" className="btn btn-sm" onClick={() => {
+                        if (store.stopUnconfirmed && store.samplingGeneration === controlGeneration) stopMonitoring();
+                    }}>Retry stop</button>}
             </div>
 
             <HeapMemory snapshot={snapshot} history={visibleHeapHistory} settingsControl={settingsControl}

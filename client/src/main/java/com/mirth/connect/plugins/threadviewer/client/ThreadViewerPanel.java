@@ -59,6 +59,7 @@ import com.mirth.connect.client.ui.UIConstants;
 import com.mirth.connect.plugins.threadviewer.client.ThreadPresentation.ChannelOption;
 import com.mirth.connect.plugins.threadviewer.shared.ThreadInfo;
 import com.mirth.connect.plugins.threadviewer.shared.ThreadSnapshot;
+import com.mirth.connect.plugins.threadviewer.shared.ThreadViewerServletInterface;
 
 import net.miginfocom.swing.MigLayout;
 
@@ -66,7 +67,7 @@ public class ThreadViewerPanel extends JPanel {
 
     interface SnapshotApi {
         void activate() throws Exception;
-        void deactivate();
+        void deactivate() throws Exception;
         ThreadSnapshot fetchSnapshot() throws Exception;
     }
 
@@ -86,6 +87,7 @@ public class ThreadViewerPanel extends JPanel {
 
     // Controls
     private final JButton toggleBtn;
+    private final JButton retryStopBtn;
     private final JButton refreshBtn;
     private final JButton exportBtn;
     private final JLabel statusLabel;
@@ -123,9 +125,15 @@ public class ThreadViewerPanel extends JPanel {
 
     public ThreadViewerPanel() {
         this(new SnapshotApi() {
-            @Override public void activate() throws Exception { ThreadViewerApiClient.activate(); }
-            @Override public void deactivate() { ThreadViewerApiClient.deactivate(); }
-            @Override public ThreadSnapshot fetchSnapshot() throws Exception { return ThreadViewerApiClient.fetchSnapshot(); }
+            private volatile ThreadViewerServletInterface servlet;
+            @Override public void activate() throws Exception {
+                var target = ThreadViewerApiClient.getServlet();
+                target.activate();
+                servlet = target;
+            }
+            // A delayed stop or retry belongs to the engine that was activated.
+            @Override public void deactivate() throws Exception { servlet.deactivate(); }
+            @Override public ThreadSnapshot fetchSnapshot() throws Exception { return servlet.getThreadSnapshot(); }
         });
     }
 
@@ -145,6 +153,11 @@ public class ThreadViewerPanel extends JPanel {
 
         toggleBtn = new JButton("Start Monitoring");
         toggleBtn.addActionListener(e -> toggleMonitoring());
+        retryStopBtn = new JButton("Retry stop");
+        retryStopBtn.setVisible(false);
+        retryStopBtn.addActionListener(e -> {
+            if (retryStopBtn.isVisible() && !monitoring.get()) stopOnEngine(null);
+        });
 
         refreshBtn = new JButton("Refresh Now");
         refreshBtn.setEnabled(false);
@@ -162,6 +175,7 @@ public class ThreadViewerPanel extends JPanel {
         JPanel btnRow = new JPanel(new MigLayout("insets 0, gap 8"));
         btnRow.setBackground(UIConstants.BACKGROUND_COLOR);
         btnRow.add(toggleBtn);
+        btnRow.add(retryStopBtn, "hidemode 3");
         btnRow.add(refreshBtn);
         btnRow.add(exportBtn);
         btnRow.add(statusLabel);
@@ -318,6 +332,7 @@ public class ThreadViewerPanel extends JPanel {
         setLastMemoryCaptureVisible(false);
 
         toggleBtn.setText("Stop Monitoring");
+        retryStopBtn.setVisible(false);
         refreshBtn.setEnabled(false);
         statusLabel.setText("Starting...");
 
@@ -345,6 +360,10 @@ public class ThreadViewerPanel extends JPanel {
             } catch (Exception e) {
                 logger.error("Failed to activate thread monitoring", e);
                 final String msg = e.getClass().getName() + ": " + e.getMessage();
+                final boolean previousStopConfirmed;
+                synchronized (controlLock) {
+                    previousStopConfirmed = activatedGeneration < 0;
+                }
                 SwingUtilities.invokeLater(() -> {
                     if (!isCurrent(currentGeneration)) return;
                     monitoring.set(false);
@@ -353,7 +372,7 @@ public class ThreadViewerPanel extends JPanel {
                     toggleBtn.setText("Start Monitoring");
                     refreshBtn.setEnabled(false);
                     setLastMemoryCaptureVisible(true);
-                    showStoppedStatus();
+                    showStopResult(previousStopConfirmed);
                     JOptionPane.showMessageDialog(ThreadViewerPanel.this,
                         "Failed to activate thread monitoring:\n" + msg,
                         "Thread Viewer", JOptionPane.ERROR_MESSAGE);
@@ -370,36 +389,47 @@ public class ThreadViewerPanel extends JPanel {
         if (!monitoring.compareAndSet(true, false)) {
             return;
         }
-        long stoppedGeneration = generation.getAndIncrement();
+        generation.incrementAndGet();
         stopPolling();
         memoryHistory.clearAllocationBaseline();
         setLastMemoryCaptureVisible(true);
 
         toggleBtn.setText("Start Monitoring");
         refreshBtn.setEnabled(false);
-        showStoppedStatus();
+        stopOnEngine(schedulerRef.getAndSet(null));
+    }
 
-        ScheduledExecutorService sched = schedulerRef.getAndSet(null);
-        if (sched != null && !sched.isShutdown()) {
-            // Cleanup runs outside the executor so a canceled queued task cannot lose deactivation.
-            Thread cleanup = new Thread(() -> {
-                shutdownScheduler(sched);
-                deactivateServer(stoppedGeneration);
-            }, "plugin-ThreadViewer-cleanup");
-            cleanup.setDaemon(true);
-            cleanup.start();
-        }
+    private void stopOnEngine(ScheduledExecutorService sched) {
+        long stopGeneration = generation.get();
+        retryStopBtn.setVisible(false);
+        statusLabel.setText("Stopping monitoring on the engine…");
+        // A canceled poll must not cancel the stop request. A later start or
+        // logout owns its own status and must not receive this completion.
+        Thread cleanup = new Thread(() -> {
+            shutdownScheduler(sched);
+            boolean confirmed = deactivateServer(stopGeneration);
+            SwingUtilities.invokeLater(() -> {
+                if (!monitoring.get() && generation.get() == stopGeneration) showStopResult(confirmed);
+            });
+        }, "plugin-ThreadViewer-cleanup");
+        cleanup.setDaemon(true);
+        cleanup.start();
     }
 
     private boolean isCurrent(long expectedGeneration) {
         return monitoring.get() && generation.get() == expectedGeneration;
     }
 
-    private void deactivateServer(long expectedGeneration) {
+    private boolean deactivateServer(long stopGeneration) {
         synchronized (controlLock) {
-            if (activatedGeneration == expectedGeneration) {
+            if (activatedGeneration < 0 || activatedGeneration > stopGeneration) return true;
+            try {
                 api.deactivate();
                 activatedGeneration = -1;
+                return true;
+            } catch (Exception e) {
+                logger.warn("Engine did not confirm the monitoring stop", e);
+                return false;
             }
         }
     }
@@ -435,6 +465,7 @@ public class ThreadViewerPanel extends JPanel {
         SwingUtilities.invokeLater(() -> {
             deactivateMonitoring();
             generation.incrementAndGet();
+            retryStopBtn.setVisible(false);
             lastSnapshot.set(null);
             memoryHistory.reset();
             heapLabel.setText("JVM heap —");
@@ -468,7 +499,12 @@ public class ThreadViewerPanel extends JPanel {
 
     // ── UI updates ───────────────────────────────────────────
 
-    private void showStoppedStatus() {
+    private void showStopResult(boolean confirmed) {
+        retryStopBtn.setVisible(!confirmed);
+        if (!confirmed) {
+            statusLabel.setText("Local polling stopped. The engine has not confirmed the stop.");
+            return;
+        }
         ThreadSnapshot snapshot = lastSnapshot.get();
         statusLabel.setText(snapshot == null ? "Monitoring stopped." :
                 String.format("Monitoring stopped. (Last snapshot: %d threads)", snapshot.getTotalThreadCount()));
