@@ -28,17 +28,25 @@ function readSavedValue(key) {
 const EDIT_CLOCK_KEY = 'thread-viewer.sampling-edit-clock';
 let lastEdit = 0;
 
-// Stamp the action even when its engine is still unknown. The shared clock
-// orders consecutive edits from different tabs within the same millisecond.
+function rememberTick(tick) {
+    if (Number.isSafeInteger(tick) && tick < Number.MAX_SAFE_INTEGER) lastEdit = Math.max(lastEdit, tick);
+}
+
+function versionedEdit(tick, value) {
+    return { version: String(tick).padStart(16, '0') + '-' + value, value };
+}
+
+// Reserve an order when the user acts, independently of when the engine is
+// identified. Promotions between storage areas and retries reuse this record.
 export function samplingEdit(value) {
-    const saved = readSavedValue(EDIT_CLOCK_KEY);
-    const shared = Number.isSafeInteger(saved) && saved < Number.MAX_SAFE_INTEGER ? saved : 0;
-    lastEdit = Math.max(Date.now(), lastEdit + 1, shared + 1);
+    rememberTick(readSavedValue(EDIT_CLOCK_KEY));
+    const tick = lastEdit = Math.max(Date.now(), lastEdit + 1);
     try {
-        localStorage.setItem(EDIT_CLOCK_KEY, String(lastEdit));
-    } catch { /* The edit can still apply to this session. */ }
-    // Concurrent actions that read the same clock have a stable tie-breaker.
-    return { version: String(lastEdit).padStart(16, '0') + '-' + value, value };
+        localStorage.setItem(EDIT_CLOCK_KEY, String(tick));
+        return versionedEdit(tick, value);
+    } catch {
+        return reserveOverflowEdit(tick, value);
+    }
 }
 
 // Web Admin rotates this public generation on each login. A pending edit can
@@ -48,6 +56,20 @@ export function pendingSamplingKey(userId) {
         const login = document.cookie?.match(/(?:^|;\s*)oie-login=([0-9a-f]{32})(?:;|$)/)?.[1];
         const base = document.querySelector?.('meta[name="oie-webadmin-app-base"]')?.content || '';
         return login && userId ? 'thread-viewer.sampling-pending:' + JSON.stringify([base, userId, login]) : null;
+    } catch {
+        return null;
+    }
+}
+
+// Only reuse an engine ID that this tab verified under the same Web Admin
+// login and mount. A reload can then save directly during a slow ID lookup.
+const VERIFIED_ENGINE = 'thread-viewer.verified-engine';
+export function verifiedServerId(loginKey, serverId) {
+    if (!loginKey) return null;
+    try {
+        if (serverId) sessionStorage.setItem(VERIFIED_ENGINE, JSON.stringify([loginKey, serverId]));
+        const entry = JSON.parse(sessionStorage.getItem(VERIFIED_ENGINE));
+        return Array.isArray(entry) && entry[0] === loginKey ? entry[1] : null;
     } catch {
         return null;
     }
@@ -90,7 +112,10 @@ export function localSamplingRecord(key, name, edit, clearThrough) {
     } catch {
         // Browser storage can be unavailable. A session edit still applies.
     }
-    if (newest) return newest;
+    if (newest) {
+        rememberTick(Number(newest.version.slice(0, 16)));
+        return newest;
+    }
     const legacy = readSavedValue(fieldKey) ?? readSavedValue(key)?.[name];
     return isSamplingValue(field, legacy) ? { version: '', value: legacy } : null;
 }
@@ -116,6 +141,47 @@ function openSamplingDatabase() {
     return database;
 }
 
+async function reserveOverflowEdit(tick, value) {
+    const db = await openSamplingDatabase();
+    if (db) {
+        try {
+            tick = await new Promise((resolve, reject) => {
+                const tx = db.transaction('fields', 'readwrite');
+                const fields = tx.objectStore('fields');
+                const read = fields.get(EDIT_CLOCK_KEY);
+                const reserve = floor => {
+                    tick = Math.max(tick, floor + 1);
+                    fields.put(tick, EDIT_CLOCK_KEY);
+                };
+                read.onsuccess = () => {
+                    if (Number.isSafeInteger(read.result)) {
+                        reserve(read.result);
+                        return;
+                    }
+                    // Older releases wrote field records without a clock.
+                    const existing = fields.getAll();
+                    existing.onsuccess = () => {
+                        let floor = 0;
+                        for (const record of existing.result) {
+                            if (/^\d{16}-\d+$/.test(record?.version)) {
+                                floor = Math.max(floor, Number(record.version.slice(0, 16)));
+                            }
+                        }
+                        reserve(floor);
+                    };
+                };
+                tx.oncomplete = () => resolve(tick);
+                tx.onabort = () => reject(tx.error);
+            });
+            rememberTick(tick);
+            try {
+                if (readSavedValue(EDIT_CLOCK_KEY) < tick) localStorage.setItem(EDIT_CLOCK_KEY, String(tick));
+            } catch { /* IndexedDB owns this reservation while localStorage is full. */ }
+        } catch { /* Both stores may be unavailable. Keep the original action for Retry save. */ }
+    }
+    return versionedEdit(tick, value);
+}
+
 export async function overflowSamplingRecord(key, name, edit, clearThrough) {
     if (!key) return null;
     const db = await openSamplingDatabase();
@@ -131,6 +197,7 @@ export async function overflowSamplingRecord(key, name, edit, clearThrough) {
                 const saved = read.result;
                 if (saved && /^\d{16}-\d+$/.test(saved.version) && isSamplingValue(SAMPLING_FIELDS[name], saved.value)) {
                     record = saved;
+                    rememberTick(Number(saved.version.slice(0, 16)));
                 }
                 if (edit && (!record || edit.version > record.version)) {
                     fields.put(edit, fieldKey);

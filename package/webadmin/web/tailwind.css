@@ -117,9 +117,10 @@
   font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
-/* Preserve a usable table viewport when the host dock has to scroll vertically. */
+/* Fit the sticky header, one complete row and a horizontal scrollbar at
+   each Web Administrator table density. The outer dock can then scroll. */
 .thread-viewer-heap + .thread-viewer-table-viewport {
-  min-block-size: 3.75rem;
+  min-block-size: calc(3.5rem + 2 * var(--head-pad-y, 7px) + 2 * var(--row-pad-y, 5px));
 }
 .thread-viewer-heap-header, .thread-viewer-heap-summary {
   display: flex;

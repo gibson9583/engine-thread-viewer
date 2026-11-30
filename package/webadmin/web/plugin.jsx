@@ -43,7 +43,7 @@ import { asBool, decodeSnapshot, preserveAllocationCounters, channelOptions,
     attributionLines, detailText, addAllocationRates, appendHeapSample, formatHeapBytes,
     formatAllocationRate, heapHistoryWithin } from './thread-model.js';
 import { DEFAULT_SAMPLING, SAMPLING_FIELDS, isSamplingValue, latestRecord, localSamplingRecord,
-    overflowSamplingRecord, clearPendingSampling, pendingSamplingKey, samplingEdit, samplingKey } from './sampling-settings.js';
+    overflowSamplingRecord, clearPendingSampling, pendingSamplingKey, samplingEdit, samplingKey, verifiedServerId } from './sampling-settings.js';
 
 const React = platform.React;
 const api = platform.api;
@@ -84,6 +84,7 @@ const store = {
     samplingRetryTimer: null,
     samplingRetryDelay: INITIAL_SETTINGS_RETRY_MS,
     samplingEdits: {},
+    samplingReservations: {},
     mountedViews: 0,
     samplingGeneration: 0,
     error: null,           // last fetch error message
@@ -161,8 +162,14 @@ function activeSamplingSession() {
     const userId = samplingUserId();
     if (!userId) return null;
     const pendingKey = pendingSamplingKey(userId);
-    const session = store.samplingSession ??= { userId, pendingKey };
+    const session = store.samplingSession ??= {
+        userId, pendingKey, verifiedKey: samplingKey(verifiedServerId(pendingKey), userId)
+    };
     return session.userId === userId && session.pendingKey === pendingKey ? session : null;
+}
+
+function samplingWriteKey(session) {
+    return store.samplingKey || session.verifiedKey || session.pendingKey;
 }
 
 function applySamplingSettings(settings) {
@@ -173,7 +180,8 @@ function applySamplingSettings(settings) {
 }
 
 function needsSettingsRetry() {
-    return store.mountedViews > 0 || (!store.samplingKey && Object.keys(store.samplingEdits).length > 0);
+    return store.mountedViews > 0 || (!store.samplingKey &&
+        (Object.keys(store.samplingEdits).length > 0 || Object.keys(store.samplingReservations).length > 0));
 }
 
 function clearSettingsRetry() {
@@ -199,7 +207,7 @@ function persistSamplingEdit(session, key, name, edit, stagedVersion) {
     // Either store can contain a newer action from another tab. A retry keeps
     // the original action's version, even if storage permissions have changed.
     void overflowSamplingRecord(key, name, savedLocally ? null : edit).then(overflow => {
-        if (activeSamplingSession() !== session || key !== (store.samplingKey || session.pendingKey)
+        if (activeSamplingSession() !== session || key !== samplingWriteKey(session) || store.samplingReservations[name]
                 || store.samplingEdits[name]?.version !== edit.version) return;
         const saved = latestRecord(overflow, local, localSamplingRecord(key, name));
         if (!saved || saved.version < edit.version) {
@@ -224,10 +232,11 @@ function syncSamplingSettings() {
     const names = Object.keys(SAMPLING_FIELDS);
     // Recover the login's staged edits even if the engine is still offline.
     const restore = (name, record) => {
-        if (!record || store.samplingKey || activeSamplingSession() !== session) return;
+        if (!record || store.samplingKey || store.samplingReservations[name] || activeSamplingSession() !== session) return;
         const staged = latestRecord(store.samplingEdits[name], record);
+        if (store.samplingEdits[name] === staged) return;
         store.samplingEdits[name] = staged;
-        if (staged.value !== store.sampling[name]) applySamplingSettings({ ...store.sampling, [name]: staged.value });
+        applySamplingSettings({ ...store.sampling, [name]: staged.value });
     };
     const stagedReads = names.map(name => {
         restore(name, localSamplingRecord(session.pendingKey, name));
@@ -245,9 +254,15 @@ function syncSamplingSettings() {
                 overflowSamplingRecord(key, name), stagedReads[i]
             ])));
             if (store.samplingLookup !== lookup || activeSamplingSession() !== session) return;
+            verifiedServerId(session.pendingKey, serverId);
+            session.verifiedKey = key;
             store.samplingKey = key;
             const settings = { ...DEFAULT_SAMPLING };
             names.forEach((name, i) => {
+                if (store.samplingReservations[name]) {
+                    settings[name] = store.sampling[name];
+                    return;
+                }
                 const [overflow, pendingOverflow] = records[i];
                 const saved = latestRecord(overflow, localSamplingRecord(key, name));
                 const staged = latestRecord(pendingOverflow, localSamplingRecord(session.pendingKey, name));
@@ -282,10 +297,28 @@ function syncSamplingSettings() {
 
 function setSamplingSetting(name, value, session = activeSamplingSession()) {
     if (!session || session !== activeSamplingSession() || !isSamplingValue(SAMPLING_FIELDS[name], value)) return;
-    const edit = samplingEdit(value);
-    store.samplingEdits[name] = edit;
-    const record = persistSamplingEdit(session, store.samplingKey || session.pendingKey, name, edit);
-    applySamplingSettings({ ...store.sampling, [name]: record.value });
+    const save = edit => {
+        delete store.samplingReservations[name];
+        store.samplingEdits[name] = edit;
+        const key = samplingWriteKey(session);
+        const record = persistSamplingEdit(session, key, name, edit, key && key !== session.pendingKey ? edit.version : null);
+        applySamplingSettings({ ...store.sampling, [name]: record.value });
+    };
+    const action = samplingEdit(value);
+    if (action instanceof Promise) {
+        store.samplingReservations[name] = action;
+        store.samplingSaveState[name] = 'saving';
+        applySamplingSettings({ ...store.sampling, [name]: value });
+        void action.then(edit => {
+            if (activeSamplingSession() !== session) {
+                if (session.verifiedKey) void overflowSamplingRecord(session.verifiedKey, name, edit);
+            } else if (store.samplingReservations[name] === action) {
+                save(edit);
+            }
+        });
+    } else {
+        save(action);
+    }
     if (!store.samplingKey) syncSamplingSettings();
 }
 
@@ -296,7 +329,8 @@ function retrySamplingSave() {
     for (const [name, state] of Object.entries(store.samplingSaveState)) {
         if (state === 'unsaved') {
             const edit = store.samplingEdits[name];
-            settings[name] = persistSamplingEdit(session, store.samplingKey || session.pendingKey, name, edit).value;
+            const key = samplingWriteKey(session);
+            settings[name] = persistSamplingEdit(session, key, name, edit, key && key !== session.pendingKey ? edit.version : null).value;
         }
     }
     applySamplingSettings(settings);
@@ -326,6 +360,7 @@ function resetSession() {
     store.samplingLookup = null;
     clearSettingsRetry();
     store.samplingEdits = {};
+    store.samplingReservations = {};
     store.error = null;
     store.notInstalledStatus = null;
     emit();
@@ -901,6 +936,8 @@ function ThreadViewerTab() {
     const visibleHeapHistory = React.useMemo(() => heapHistoryWithin(heapHistory, sampling.historyMinutes),
         [heapHistory, sampling.historyMinutes]);
     const saveStates = Object.values(store.samplingSaveState);
+    const awaitingEngine = !store.samplingSession?.verifiedKey &&
+        (Object.keys(store.samplingEdits).length > 0 || Object.keys(store.samplingReservations).length > 0);
     const settingsControl = (
         <div key={samplingUserId()} className="thread-viewer-sampling">
             <SamplingField name="intervalSeconds" label="Sample every" unit="s" value={sampling.intervalSeconds} />
@@ -1014,12 +1051,10 @@ function ThreadViewerTab() {
                 <button type="button" className="btn btn-sm" onClick={clearFilters}>Clear Filters</button>
             </div>
             <div className="thread-viewer-diagnostics">
-                {saveStates.length > 0 && <span role="status">
-                    {saveStates.includes('unsaved') ? <>Browser storage could not save your sampling preferences.{' '}
-                        <button type="button" className="btn" onClick={retrySamplingSave}>Retry save</button></>
-                        : saveStates.includes('identifying') ? 'Keep this tab open until the engine is identified to save your preferences.'
-                        : 'Saving sampling preferences…'}
-                </span>}
+                {awaitingEngine && <span role="status">Keep this tab open and stay signed in until the engine is identified. Signing out will discard these sampling changes.</span>}
+                {saveStates.includes('unsaved') ? <span role="status">Browser storage could not save your sampling preferences.{' '}
+                    <button type="button" className="btn" onClick={retrySamplingSave}>Retry save</button></span>
+                    : saveStates.includes('saving') && <span role="status">Saving sampling preferences…</span>}
                 {snapshot && snapshot.deadlockDetected && (
                     <span role="alert" className="text-err font-bold">DEADLOCK DETECTED</span>
                 )}

@@ -308,7 +308,7 @@ var TV_CSS = `/*! tailwindcss v4.3.2 | MIT License | https://tailwindcss.com */
   font-variant-numeric: tabular-nums;
 }
 .thread-viewer-heap + .thread-viewer-table-viewport {
-  min-block-size: 3.75rem;
+  min-block-size: calc(3.5rem + 2 * var(--head-pad-y, 7px) + 2 * var(--row-pad-y, 5px));
 }
 .thread-viewer-heap-header, .thread-viewer-heap-summary {
   display: flex;
@@ -588,21 +588,38 @@ function readSavedValue(key) {
 }
 var EDIT_CLOCK_KEY = "thread-viewer.sampling-edit-clock";
 var lastEdit = 0;
+function rememberTick(tick) {
+  if (Number.isSafeInteger(tick) && tick < Number.MAX_SAFE_INTEGER) lastEdit = Math.max(lastEdit, tick);
+}
+function versionedEdit(tick, value) {
+  return { version: String(tick).padStart(16, "0") + "-" + value, value };
+}
 function samplingEdit(value) {
-  const saved = readSavedValue(EDIT_CLOCK_KEY);
-  const shared = Number.isSafeInteger(saved) && saved < Number.MAX_SAFE_INTEGER ? saved : 0;
-  lastEdit = Math.max(Date.now(), lastEdit + 1, shared + 1);
+  rememberTick(readSavedValue(EDIT_CLOCK_KEY));
+  const tick = lastEdit = Math.max(Date.now(), lastEdit + 1);
   try {
-    localStorage.setItem(EDIT_CLOCK_KEY, String(lastEdit));
+    localStorage.setItem(EDIT_CLOCK_KEY, String(tick));
+    return versionedEdit(tick, value);
   } catch {
+    return reserveOverflowEdit(tick, value);
   }
-  return { version: String(lastEdit).padStart(16, "0") + "-" + value, value };
 }
 function pendingSamplingKey(userId) {
   try {
     const login = document.cookie?.match(/(?:^|;\s*)oie-login=([0-9a-f]{32})(?:;|$)/)?.[1];
     const base = document.querySelector?.('meta[name="oie-webadmin-app-base"]')?.content || "";
     return login && userId ? "thread-viewer.sampling-pending:" + JSON.stringify([base, userId, login]) : null;
+  } catch {
+    return null;
+  }
+}
+var VERIFIED_ENGINE = "thread-viewer.verified-engine";
+function verifiedServerId(loginKey, serverId) {
+  if (!loginKey) return null;
+  try {
+    if (serverId) sessionStorage.setItem(VERIFIED_ENGINE, JSON.stringify([loginKey, serverId]));
+    const entry = JSON.parse(sessionStorage.getItem(VERIFIED_ENGINE));
+    return Array.isArray(entry) && entry[0] === loginKey ? entry[1] : null;
   } catch {
     return null;
   }
@@ -640,7 +657,10 @@ function localSamplingRecord(key, name, edit, clearThrough) {
     }
   } catch {
   }
-  if (newest) return newest;
+  if (newest) {
+    rememberTick(Number(newest.version.slice(0, 16)));
+    return newest;
+  }
   const legacy = readSavedValue(fieldKey) ?? readSavedValue(key)?.[name];
   return isSamplingValue(field, legacy) ? { version: "", value: legacy } : null;
 }
@@ -669,6 +689,47 @@ function openSamplingDatabase() {
   }
   return database;
 }
+async function reserveOverflowEdit(tick, value) {
+  const db = await openSamplingDatabase();
+  if (db) {
+    try {
+      tick = await new Promise((resolve, reject) => {
+        const tx = db.transaction("fields", "readwrite");
+        const fields = tx.objectStore("fields");
+        const read = fields.get(EDIT_CLOCK_KEY);
+        const reserve = (floor) => {
+          tick = Math.max(tick, floor + 1);
+          fields.put(tick, EDIT_CLOCK_KEY);
+        };
+        read.onsuccess = () => {
+          if (Number.isSafeInteger(read.result)) {
+            reserve(read.result);
+            return;
+          }
+          const existing = fields.getAll();
+          existing.onsuccess = () => {
+            let floor = 0;
+            for (const record of existing.result) {
+              if (/^\d{16}-\d+$/.test(record?.version)) {
+                floor = Math.max(floor, Number(record.version.slice(0, 16)));
+              }
+            }
+            reserve(floor);
+          };
+        };
+        tx.oncomplete = () => resolve(tick);
+        tx.onabort = () => reject(tx.error);
+      });
+      rememberTick(tick);
+      try {
+        if (readSavedValue(EDIT_CLOCK_KEY) < tick) localStorage.setItem(EDIT_CLOCK_KEY, String(tick));
+      } catch {
+      }
+    } catch {
+    }
+  }
+  return versionedEdit(tick, value);
+}
 async function overflowSamplingRecord(key, name, edit, clearThrough) {
   if (!key) return null;
   const db = await openSamplingDatabase();
@@ -684,6 +745,7 @@ async function overflowSamplingRecord(key, name, edit, clearThrough) {
         const saved = read.result;
         if (saved && /^\d{16}-\d+$/.test(saved.version) && isSamplingValue(SAMPLING_FIELDS[name], saved.value)) {
           record = saved;
+          rememberTick(Number(saved.version.slice(0, 16)));
         }
         if (edit && (!record || edit.version > record.version)) {
           fields.put(edit, fieldKey);
@@ -986,6 +1048,7 @@ var store = {
   samplingRetryTimer: null,
   samplingRetryDelay: INITIAL_SETTINGS_RETRY_MS,
   samplingEdits: {},
+  samplingReservations: {},
   mountedViews: 0,
   samplingGeneration: 0,
   error: null,
@@ -1057,8 +1120,15 @@ function activeSamplingSession() {
   const userId = samplingUserId();
   if (!userId) return null;
   const pendingKey = pendingSamplingKey(userId);
-  const session = store.samplingSession ??= { userId, pendingKey };
+  const session = store.samplingSession ??= {
+    userId,
+    pendingKey,
+    verifiedKey: samplingKey(verifiedServerId(pendingKey), userId)
+  };
   return session.userId === userId && session.pendingKey === pendingKey ? session : null;
+}
+function samplingWriteKey(session) {
+  return store.samplingKey || session.verifiedKey || session.pendingKey;
 }
 function applySamplingSettings(settings) {
   const intervalChanged = store.sampling.intervalSeconds !== settings.intervalSeconds;
@@ -1067,7 +1137,7 @@ function applySamplingSettings(settings) {
   emit();
 }
 function needsSettingsRetry() {
-  return store.mountedViews > 0 || !store.samplingKey && Object.keys(store.samplingEdits).length > 0;
+  return store.mountedViews > 0 || !store.samplingKey && (Object.keys(store.samplingEdits).length > 0 || Object.keys(store.samplingReservations).length > 0);
 }
 function clearSettingsRetry() {
   clearTimeout(store.samplingRetryTimer);
@@ -1088,7 +1158,7 @@ function persistSamplingEdit(session, key, name, edit, stagedVersion) {
     store.samplingSaveState[name] = "saving";
   }
   void overflowSamplingRecord(key, name, savedLocally ? null : edit).then((overflow) => {
-    if (activeSamplingSession() !== session || key !== (store.samplingKey || session.pendingKey) || store.samplingEdits[name]?.version !== edit.version) return;
+    if (activeSamplingSession() !== session || key !== samplingWriteKey(session) || store.samplingReservations[name] || store.samplingEdits[name]?.version !== edit.version) return;
     const saved = latestRecord(overflow, local, localSamplingRecord(key, name));
     if (!saved || saved.version < edit.version) {
       store.samplingSaveState[name] = "unsaved";
@@ -1110,10 +1180,11 @@ function syncSamplingSettings() {
   }
   const names = Object.keys(SAMPLING_FIELDS);
   const restore = (name, record) => {
-    if (!record || store.samplingKey || activeSamplingSession() !== session) return;
+    if (!record || store.samplingKey || store.samplingReservations[name] || activeSamplingSession() !== session) return;
     const staged = latestRecord(store.samplingEdits[name], record);
+    if (store.samplingEdits[name] === staged) return;
     store.samplingEdits[name] = staged;
-    if (staged.value !== store.sampling[name]) applySamplingSettings({ ...store.sampling, [name]: staged.value });
+    applySamplingSettings({ ...store.sampling, [name]: staged.value });
   };
   const stagedReads = names.map((name) => {
     restore(name, localSamplingRecord(session.pendingKey, name));
@@ -1130,9 +1201,15 @@ function syncSamplingSettings() {
       stagedReads[i]
     ])));
     if (store.samplingLookup !== lookup || activeSamplingSession() !== session) return;
+    verifiedServerId(session.pendingKey, serverId);
+    session.verifiedKey = key;
     store.samplingKey = key;
     const settings = { ...DEFAULT_SAMPLING };
     names.forEach((name, i) => {
+      if (store.samplingReservations[name]) {
+        settings[name] = store.sampling[name];
+        return;
+      }
       const [overflow, pendingOverflow] = records[i];
       const saved = latestRecord(overflow, localSamplingRecord(key, name));
       const staged = latestRecord(pendingOverflow, localSamplingRecord(session.pendingKey, name));
@@ -1164,10 +1241,28 @@ function syncSamplingSettings() {
 }
 function setSamplingSetting(name, value, session = activeSamplingSession()) {
   if (!session || session !== activeSamplingSession() || !isSamplingValue(SAMPLING_FIELDS[name], value)) return;
-  const edit = samplingEdit(value);
-  store.samplingEdits[name] = edit;
-  const record = persistSamplingEdit(session, store.samplingKey || session.pendingKey, name, edit);
-  applySamplingSettings({ ...store.sampling, [name]: record.value });
+  const save = (edit) => {
+    delete store.samplingReservations[name];
+    store.samplingEdits[name] = edit;
+    const key = samplingWriteKey(session);
+    const record = persistSamplingEdit(session, key, name, edit, key && key !== session.pendingKey ? edit.version : null);
+    applySamplingSettings({ ...store.sampling, [name]: record.value });
+  };
+  const action = samplingEdit(value);
+  if (action instanceof Promise) {
+    store.samplingReservations[name] = action;
+    store.samplingSaveState[name] = "saving";
+    applySamplingSettings({ ...store.sampling, [name]: value });
+    void action.then((edit) => {
+      if (activeSamplingSession() !== session) {
+        if (session.verifiedKey) void overflowSamplingRecord(session.verifiedKey, name, edit);
+      } else if (store.samplingReservations[name] === action) {
+        save(edit);
+      }
+    });
+  } else {
+    save(action);
+  }
   if (!store.samplingKey) syncSamplingSettings();
 }
 function retrySamplingSave() {
@@ -1177,7 +1272,8 @@ function retrySamplingSave() {
   for (const [name, state] of Object.entries(store.samplingSaveState)) {
     if (state === "unsaved") {
       const edit = store.samplingEdits[name];
-      settings[name] = persistSamplingEdit(session, store.samplingKey || session.pendingKey, name, edit).value;
+      const key = samplingWriteKey(session);
+      settings[name] = persistSamplingEdit(session, key, name, edit, key && key !== session.pendingKey ? edit.version : null).value;
     }
   }
   applySamplingSettings(settings);
@@ -1205,6 +1301,7 @@ function resetSession() {
   store.samplingLookup = null;
   clearSettingsRetry();
   store.samplingEdits = {};
+  store.samplingReservations = {};
   store.error = null;
   store.notInstalledStatus = null;
   emit();
@@ -1726,6 +1823,7 @@ function ThreadViewerTab() {
     [heapHistory, sampling.historyMinutes]
   );
   const saveStates = Object.values(store.samplingSaveState);
+  const awaitingEngine = !store.samplingSession?.verifiedKey && (Object.keys(store.samplingEdits).length > 0 || Object.keys(store.samplingReservations).length > 0);
   const settingsControl = /* @__PURE__ */ React.createElement("div", { key: samplingUserId(), className: "thread-viewer-sampling" }, /* @__PURE__ */ React.createElement(SamplingField, { name: "intervalSeconds", label: "Sample every", unit: "s", value: sampling.intervalSeconds }), /* @__PURE__ */ React.createElement(SamplingField, { name: "historyMinutes", label: "Chart window", unit: "min", value: sampling.historyMinutes }));
   const setFilter = (key, value) => {
     store.filters = { ...store.filters, [key]: value };
@@ -1855,7 +1953,7 @@ function ThreadViewerTab() {
     },
     /* @__PURE__ */ React.createElement("option", { value: "" }, "All Associations"),
     associations.map((kind) => /* @__PURE__ */ React.createElement("option", { key: kind, value: kind }, associationLabel(kind)))
-  ), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn btn-sm", onClick: clearFilters }, "Clear Filters")), /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-diagnostics" }, saveStates.length > 0 && /* @__PURE__ */ React.createElement("span", { role: "status" }, saveStates.includes("unsaved") ? /* @__PURE__ */ React.createElement(React.Fragment, null, "Browser storage could not save your sampling preferences.", " ", /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn", onClick: retrySamplingSave }, "Retry save")) : saveStates.includes("identifying") ? "Keep this tab open until the engine is identified to save your preferences." : "Saving sampling preferences\u2026"), snapshot && snapshot.deadlockDetected && /* @__PURE__ */ React.createElement("span", { role: "alert", className: "text-err font-bold" }, "DEADLOCK DETECTED"), /* @__PURE__ */ React.createElement("span", { role: "status", className: "thread-viewer-status " + (error && monitoring ? "text-err" : "text-text-faint") }, status)), /* @__PURE__ */ React.createElement(
+  ), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn btn-sm", onClick: clearFilters }, "Clear Filters")), /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-diagnostics" }, awaitingEngine && /* @__PURE__ */ React.createElement("span", { role: "status" }, "Keep this tab open and stay signed in until the engine is identified. Signing out will discard these sampling changes."), saveStates.includes("unsaved") ? /* @__PURE__ */ React.createElement("span", { role: "status" }, "Browser storage could not save your sampling preferences.", " ", /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn", onClick: retrySamplingSave }, "Retry save")) : saveStates.includes("saving") && /* @__PURE__ */ React.createElement("span", { role: "status" }, "Saving sampling preferences\u2026"), snapshot && snapshot.deadlockDetected && /* @__PURE__ */ React.createElement("span", { role: "alert", className: "text-err font-bold" }, "DEADLOCK DETECTED"), /* @__PURE__ */ React.createElement("span", { role: "status", className: "thread-viewer-status " + (error && monitoring ? "text-err" : "text-text-faint") }, status)), /* @__PURE__ */ React.createElement(
     HeapMemory,
     {
       snapshot,

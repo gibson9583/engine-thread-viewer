@@ -13,7 +13,7 @@ const script = compiled.replace(/import \{ platform \} from "@oie\/web-shell";/,
     + 'fetchSnapshot, startMonitoring, stopMonitoring, resetSession, filteredThreads, HeapMemory, HeapTrend, '
     + 'syncSamplingSettings, setSamplingSetting, SamplingField, register };';
 
-function fixture(widths = null, preferences = new Map(), clock = Date, indexedDB) {
+function fixture(widths = null, preferences = new Map(), clock = Date, indexedDB, sessionStorage) {
     const toasts = [], dialogs = [];
     const state = new Map([['user', { id: 1 }]]);
     const subscriptions = new Map();
@@ -51,7 +51,7 @@ function fixture(widths = null, preferences = new Map(), clock = Date, indexedDB
         removeItem: key => preferences.delete(key)
     };
     const document = { getElementById: () => ({}), cookie: 'oie-login=' + 'a'.repeat(32) };
-    const context = vm.createContext({ platform, navigator, localStorage, document, indexedDB, Date: clock,
+    const context = vm.createContext({ platform, navigator, localStorage, sessionStorage, document, indexedDB, Date: clock,
         setTimeout: (callback, delay) => {
             timers.set(++nextTimer, { callback, delay });
             return nextTimer;
@@ -697,6 +697,82 @@ test('a staged edit in IndexedDB survives both a full localStorage area and an i
     nextLogin.document.cookie = 'oie-login=' + 'd'.repeat(32);
     await nextLogin.syncSamplingSettings();
     assert.equal(nextLogin.store.sampling.historyMinutes, 21);
+});
+
+test('a full origin orders new edits across a clock rollback and delayed engine identification', async () => {
+    const preferences = new Map(), db = new IDBFactory();
+    let now = 1700000000000;
+    const clock = class extends Date { static now() { return now; } };
+    const open = () => {
+        const viewer = fixture(null, preferences, clock, db);
+        viewer.localStorage.setItem = () => { throw new Error('Quota exceeded'); };
+        return viewer;
+    };
+    const first = open();
+    await first.syncSamplingSettings();
+    first.setSamplingSetting('intervalSeconds', 31);
+    await waitForSamplingSave(first);
+    assert.equal(preferences.size, 0);
+    now -= 120000;
+    const delayed = open();
+    let identify;
+    delayed.api.server.id = () => new Promise(resolve => { identify = resolve; });
+    const lookup = delayed.syncSamplingSettings();
+    delayed.setSamplingSetting('intervalSeconds', 17);
+    await waitForSamplingSave(delayed);
+    const ready = open();
+    await ready.syncSamplingSettings();
+    assert.equal(ready.store.sampling.intervalSeconds, 17);
+    ready.setSamplingSetting('intervalSeconds', 11);
+    await waitForSamplingSave(ready);
+    identify('engine-a');
+    await lookup;
+    assert.equal(delayed.store.sampling.intervalSeconds, 11);
+    const reopened = open();
+    await reopened.syncSamplingSettings();
+    assert.equal(reopened.store.sampling.intervalSeconds, 11);
+});
+
+test('engine identification keeps a staged or restored default visibly pending until promotion', async () => {
+    const prefs = new Map();
+    const first = fixture(null, prefs);
+    first.api.server.id = () => new Promise(() => {});
+    first.setSamplingSetting('intervalSeconds', 5);
+    const warning = viewer => /Signing out will discard/.test(textContent(viewer.ThreadViewerTab()));
+    assert.equal(warning(first), true);
+    const restored = fixture(null, prefs);
+    const lookup = restored.syncSamplingSettings();
+    assert.equal(warning(restored), true);
+    await lookup;
+    assert.equal(warning(restored), false);
+});
+
+test('an identified login saves across reload and logout while a fresh identity request is delayed', async () => {
+    const prefs = new Map(), tabData = new Map();
+    const tab = { getItem: key => tabData.get(key) ?? null, setItem: (key, value) => tabData.set(key, value) };
+    const open = () => fixture(null, prefs, Date, undefined, tab);
+    const first = open();
+    await first.syncSamplingSettings();
+    first.setSamplingSetting('intervalSeconds', 19);
+    const reload = open();
+    reload.register(reload.platform);
+    reload.api.server.id = () => new Promise(() => {});
+    reload.setSamplingSetting('intervalSeconds', 37);
+    reload.setUser(null);
+    const nextLogin = open();
+    nextLogin.document.cookie = 'oie-login=' + 'b'.repeat(32);
+    assert.equal(nextLogin.store.samplingKey, null);
+    await nextLogin.syncSamplingSettings();
+    assert.equal(nextLogin.store.sampling.intervalSeconds, 37);
+    const otherMount = open();
+    otherMount.document.querySelector = () => ({ content: '/other' });
+    otherMount.api.server.id = async () => 'engine-b';
+    otherMount.setSamplingSetting('intervalSeconds', 13);
+    assert.match(textContent(otherMount.ThreadViewerTab()), /Signing out will discard/);
+    await otherMount.syncSamplingSettings();
+    const original = open();
+    await original.syncSamplingSettings();
+    assert.equal(original.store.sampling.intervalSeconds, 37);
 });
 
 test('unavailable browser storage reports the unsaved preference and retries the original edit', async () => {
