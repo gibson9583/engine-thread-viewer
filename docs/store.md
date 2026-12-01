@@ -1,6 +1,6 @@
 # Thread Viewer
 
-Engine compatibility for the prepared 1.0.8 release: **OIE 4.6.0 and 4.7.0 only**. See the [release preparation notes](oie-4.6-4.7-release.md) for validation status.
+Thread Viewer 1.1.0 targets **OIE 4.6.0 and 4.7.0**. See the [release preparation notes](oie-4.6-4.7-release.md) for the validation checklist.
 
 A dashboard plugin for Open Integration Engine that provides **real-time JVM
 thread monitoring** — channel-aware filtering, deadlock detection, and
@@ -31,7 +31,7 @@ dashboard status table). Both talk to the same engine-side servlet.
 
 ## Requirements
 
-- Open Integration Engine **4.6.0** or newer.
+- Open Integration Engine **4.6.0 or 4.7.0**.
 - The Web Administrator UI additionally requires the Web Support plugin.
 - An engine restart after install to activate the plugin.
 

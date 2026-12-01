@@ -5,7 +5,7 @@
     "description": "Real-time JVM thread monitoring with channel-aware filtering, deadlock detection, and jstack-compatible thread dump export — in the Swing and Web Administrators.",
     "type": "plugin",
     "ui": ["web", "swing"],
-    "version": "1.0.8",
+    "version": "1.1.0",
     "minEngineVersion": "4.6.0",
     "maxEngineVersion": "4.7.0",
     "filename": "thread-viewer-{version}.zip",

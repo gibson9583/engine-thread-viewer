@@ -1,6 +1,6 @@
 # OIE Thread Viewer Plugin
 
-Release 1.0.8 is being prepared with engine compatibility limited to OIE **4.6.0 and 4.7.0**. Runtime validation on the final 4.7.0 release is pending; see the [release preparation notes](docs/oie-4.6-4.7-release.md).
+Thread Viewer 1.1.0 targets OIE **4.6.0 and 4.7.0**. See the [release preparation notes](docs/oie-4.6-4.7-release.md) for the validation checklist.
 
 A dashboard plugin for Open Integration Engine (OIE) that provides real-time JVM thread monitoring
 with channel-aware filtering, deadlock detection, and jstack-compatible thread dump export.
@@ -30,7 +30,7 @@ Works in both administrators: the classic Swing Administrator and the
 
 ## Requirements
 
-- OIE 4.6.0+
+- OIE 4.6.0 or 4.7.0
 - The Web Support plugin for the Web Administrator UI
 - Java 17+
 
@@ -48,7 +48,7 @@ mvn clean package
 (CI installs the same jars from the published OIE distribution tarball instead —
 see `.github/workflows/build.yml`.)
 
-The plugin ZIP will be in `package/target/thread-viewer-1.0.7.zip` (or the overridden revision).
+The plugin ZIP will be in `package/target/thread-viewer-1.1.0.zip` (or the overridden revision).
 The Maven build runs Java regression tests and the web tests, and installs the locked frontend
 dependencies with `npm ci`. Compile against published Java 17 engine artifacts when validating
 Java 17 support; locally rebuilt engine JARs may target a newer Java version.
@@ -98,7 +98,7 @@ to the `extensions` directory. A restart is required after installation.
 
 The same plugin ZIP carries a web UI half (`webadmin/` inside the ZIP). On an engine with
 the [OIE Web Administrator](https://github.com/gibson9583/oie-web-client) connected (engine
-4.6.0+ with the Web Support plugin), the web admin discovers it automatically after the
+4.6.0 or 4.7.0 with the Web Support plugin), the web admin discovers it automatically after the
 engine restart — no separate install. A **Thread Viewer** tab appears below the dashboard
 status table with the same features as the Swing panel:
 
@@ -166,9 +166,9 @@ Both administrators schedule the next automatic capture 5 seconds after the prev
 finishes. **Refresh Now** requests a capture and restarts that delay when it finishes.
 The heap history keeps the last 5 minutes, up to 60 samples. Each capture briefly pauses the engine's
 JVM, and the pause is longer when the heap holds more objects.
-In Web Admin, the **JVM heap** row is collapsed by default and shows the current values. Click it
-to show or hide the heap chart. The chart stays open when you switch dashboard tabs. It closes
-again when the page reloads.
+In Web Admin, the **JVM heap** row is collapsed by default and shows the current values. Use
+**Show chart** to expand it and **Hide chart** to collapse it. The chart stays open when you switch
+dashboard tabs and closes when you reload the page.
 **Allocation rate (MB/s)** shows how quickly each thread allocated objects between two successful
 captures, using 1,000,000 bytes per MB. Sort by this column to find allocation-heavy threads.
 Allocated objects can outlive the allocating thread and be shared across workers, so use the heap
