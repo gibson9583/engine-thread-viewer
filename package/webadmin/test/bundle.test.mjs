@@ -9,7 +9,7 @@ const compiled = readFileSync(new URL('../web/plugin.js', import.meta.url), 'utf
 const script = compiled.replace(/import \{ platform \} from "@oie\/web-shell";/, 'const platform = globalThis.platform;')
     .replace(/export \{\s*register\s*\};?\s*$/, '')
     + '\nglobalThis.subject = { store, emit, ThreadViewerTab, ThreadRow, showDetail, copyText, normalizeSnapshot, buildThreadDump, '
-    + 'fetchSnapshot, startMonitoring, stopMonitoring, resetSession, filteredThreads, HeapMemory, HeapTrend, register };';
+    + 'fetchSnapshot, startMonitoring, stopMonitoring, syncWithServer, resetSession, filteredThreads, HeapMemory, HeapTrend, register };';
 
 function fixture(widths = null) {
     const toasts = [], dialogs = [];
@@ -19,7 +19,7 @@ function fixture(widths = null) {
     const node = (type, props, ...children) => ({ type, props: props || {}, children: children.flat(),
         replaceChildren(...next) { this.children = next; } });
     const platform = {
-        React: { useReducer: () => [0, () => {}], useEffect: () => {}, useRef: () => ({ current: null }),
+        React: { useReducer: () => [0, () => {}], useEffect: () => {}, useRef: current => ({ current }),
             useMemo: compute => compute(), useState: value => [value, () => {}], useId: () => 'field-error',
             createElement: node },
         api: { asList, parseBody: text => Object.values(JSON.parse(text))[0] },
@@ -566,7 +566,7 @@ test('a peer ending or replacing a run stops polling and retains its last sample
             : wireSample(9000, 20 * MB, 'replacement');
         await f.startMonitoring();
         await new Promise(setImmediate);
-        staleStop.props.onClick();
+        staleStop.props.onClick({ detail: 0 });
         assert.equal(f.store.monitoring, true);
         assert.equal(f.store.heapHistory.length, 1);
         assert.equal(f.store.snapshot.threads[0].allocatedMBPerSecond, null);
@@ -591,6 +591,74 @@ test('a restart retires an outstanding stop before it can affect the next run', 
         monitoringPath + '/next/activate']);
     assert.equal(f.store.runId, 'next');
     assert.equal(f.store.monitoring, true);
+});
+
+function monitoringButton(f) {
+    // One mounted tab keeps the same ref while React updates the button's handlers.
+    let ref;
+    f.platform.React.useRef = current => ref ??= { current };
+    return () => collect(f.ThreadViewerTab(), n => n.type === 'button'
+        && n.children.includes(f.store.monitoring ? 'Stop Monitoring' : 'Start Monitoring'))[0].props;
+}
+
+test('a held monitoring button cannot reverse its action on peer stop or initial join', async () => {
+    for (const wasMonitoring of [true, false]) {
+        for (const pointer of [true, false]) {
+            const f = fixture();
+            const button = monitoringButton(f);
+            const down = props => pointer ? props.onPointerDown({ button: 0 }) : props.onKeyDown(keyEvent(' '));
+            const click = props => props.onClick({ detail: pointer ? 1 : 0 });
+            const state = { runId: 'peer', active: !wasMonitoring };
+            const posts = [];
+            f.api.get = async path => path === monitoringPath ? state : wireCapture(state,
+                state.active ? memorySample(1000, MB) : undefined);
+            f.api.post = async path => {
+                posts.push(path);
+                return { runId: 'peer', active: path.endsWith('/activate') };
+            };
+            f.store.monitoring = wasMonitoring;
+            f.store.runId = wasMonitoring ? 'old' : null;
+            down(button());
+            if (wasMonitoring) await f.fetchSnapshot();
+            else await f.syncWithServer();
+            assert.equal(f.store.monitoring, !wasMonitoring);
+            const updated = button();
+            if (!pointer) updated.onKeyDown(keyEvent(' ', { repeat: true }));
+            click(updated);
+            await new Promise(setImmediate);
+            assert.deepEqual(posts, [], 'Release must not send the opposite command');
+            down(updated);
+            click(updated);
+            await new Promise(setImmediate);
+            assert.deepEqual(posts, [monitoringPath + '/peer/' + (wasMonitoring ? 'activate' : 'deactivate')]);
+        }
+    }
+});
+
+test('a fresh Start press remains valid while the previous Stop acknowledgement arrives', async () => {
+    const f = fixture();
+    const button = monitoringButton(f);
+    f.store.monitoring = true;
+    f.store.runId = 'old';
+    let finishStop;
+    const posts = [];
+    f.api.post = path => {
+        posts.push(path);
+        if (path.endsWith('/deactivate')) return new Promise(resolve => { finishStop = resolve; });
+        return confirmControl(path);
+    };
+    f.api.get = withInactiveRun(async () => wireSample(1000, MB));
+    button().onClick({ detail: 0 }); // assistive or programmatic click without a preceding press
+    assert.deepEqual(posts, [monitoringPath + '/old/deactivate']);
+    let prevented = false;
+    button().onKeyDown(keyEvent('Enter', { repeat: true, preventDefault: () => { prevented = true; } }));
+    assert.equal(prevented, true, 'Holding Enter cannot activate the next command');
+    button().onKeyDown(keyEvent(' '));
+    finishStop(inactiveRun);
+    await f.store.deactivating;
+    button().onClick({ detail: 0 });
+    await new Promise(setImmediate);
+    assert.deepEqual(posts, [monitoringPath + '/old/deactivate', monitoringPath + '/next/activate']);
 });
 
 test('the heap section starts collapsed with current values and expands to show the chart', () => {

@@ -7,6 +7,8 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.awt.Dimension;
 import java.awt.Point;
+import java.awt.event.ActionEvent;
+import java.awt.event.KeyEvent;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -25,6 +27,7 @@ import javax.swing.SortOrder;
 import javax.swing.JTable;
 import javax.swing.JTextArea;
 import javax.swing.JViewport;
+import javax.swing.KeyStroke;
 import javax.swing.SwingUtilities;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
@@ -435,8 +438,12 @@ class ThreadViewerPanelTest {
             });
             assertTrue(firstActivation.await(3, TimeUnit.SECONDS));
             onEdt(() -> {
+                var toggle = field(panelRef.get(), "toggleBtn", JButton.class);
+                spaceKey(toggle, false);
                 panelRef.get().deactivateMonitoring();
                 panelRef.get().activateMonitoring();
+                spaceKey(toggle, true);
+                assertEquals("Stop Monitoring", toggle.getText(), "A held Stop belongs to the original run");
             });
             releaseActivation.countDown();
             assertEquals("activate 1", controls.poll(3, TimeUnit.SECONDS));
@@ -617,6 +624,7 @@ class ThreadViewerPanelTest {
                 var last = new AtomicReference<ThreadSnapshot>();
                 onEdt(() -> {
                     last.set((ThreadSnapshot) field(panel.get(), "lastSnapshot", AtomicReference.class).get());
+                    spaceKey(field(panel.get(), "toggleBtn", JButton.class), false);
                     var next = servlet.deactivateRun("0");
                     if (replacement) servlet.activateRun(next.getRunId());
                     field(panel.get(), "refreshBtn", JButton.class).doClick(0);
@@ -632,7 +640,12 @@ class ThreadViewerPanelTest {
                     assertTrue(field(viewer, "exportBtn", JButton.class).isEnabled());
                     assertEquals(replacement, servlet.isActive());
                     assertEquals(1, reads.get());
-                    field(viewer, "toggleBtn", JButton.class).doClick(0);
+                    var toggle = field(viewer, "toggleBtn", JButton.class);
+                    spaceKey(toggle, false); // Key repeat while the original Stop is held.
+                    spaceKey(toggle, true);
+                    assertEquals("Start Monitoring", toggle.getText(), "Releasing Stop must not start another run");
+                    spaceKey(toggle, false);
+                    spaceKey(toggle, true);
                 });
                 assertTrue(messages.poll(3, TimeUnit.SECONDS).startsWith("Threads:"));
                 onEdt(() -> {
@@ -772,9 +785,17 @@ class ThreadViewerPanelTest {
         });
         try {
             for (int attempt = 0; attempt < 2; attempt++) {
-                onEdt(() -> panel.get().activateMonitoring());
+                onEdt(() -> {
+                    panel.get().activateMonitoring();
+                    spaceKey(field(panel.get(), "toggleBtn", JButton.class), false);
+                });
                 assertEquals("The engine has not confirmed the start. Start again or stop this run.",
                         messages.poll(3, TimeUnit.SECONDS));
+                onEdt(() -> {
+                    var toggle = field(panel.get(), "toggleBtn", JButton.class);
+                    spaceKey(toggle, true);
+                    assertEquals("Start Monitoring", toggle.getText(), "A held Stop must not retry a failed Start");
+                });
             }
             onEdt(() -> {
                 var stop = field(panel.get(), "retryStopBtn", JButton.class);
@@ -787,6 +808,11 @@ class ThreadViewerPanelTest {
         } finally {
             onEdt(() -> panel.get().deactivateMonitoring());
         }
+    }
+
+    private static void spaceKey(JButton button, boolean release) {
+        var key = button.getInputMap().get(KeyStroke.getKeyStroke(KeyEvent.VK_SPACE, 0, release));
+        button.getActionMap().get(key).actionPerformed(new ActionEvent(button, ActionEvent.ACTION_PERFORMED, null));
     }
 
     private abstract static class TestServlet implements ThreadViewerServletInterface {

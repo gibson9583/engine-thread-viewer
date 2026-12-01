@@ -1411,9 +1411,15 @@ function ThreadViewerTab() {
       store.mountedViews--;
     };
   }, []);
-  const { monitoring, starting, snapshot, error, notInstalledStatus, filters, sort, heapHistory } = store;
+  const { monitoring, starting, runId, snapshot, error, notInstalledStatus, filters, sort, heapHistory } = store;
   const controlGeneration = store.generation;
   const unresolvedRun = !!store.runId && !monitoring && !starting && !store.deactivating;
+  const pressedActions = React.useRef({});
+  const toggleMonitoring = () => {
+    if (controlGeneration !== store.generation || monitoring !== store.monitoring || monitoring && runId !== store.runId) return;
+    if (monitoring) stopMonitoring();
+    else startMonitoring();
+  };
   const setFilter = (key, value) => {
     store.filters = { ...store.filters, [key]: value };
     emit();
@@ -1470,10 +1476,25 @@ function ThreadViewerTab() {
       type: "button",
       className: "btn btn-sm " + (monitoring ? "" : "btn-primary"),
       disabled: starting,
-      onClick: () => {
-        if (store.generation !== controlGeneration) return;
-        if (monitoring) stopMonitoring();
-        else startMonitoring();
+      onPointerDown: (e) => {
+        if (e.button === 0) pressedActions.current.pointer = toggleMonitoring;
+      },
+      onPointerCancel: () => {
+        delete pressedActions.current.pointer;
+      },
+      onKeyDown: (e) => {
+        if (e.key !== " " && e.key !== "Enter") return;
+        if (e.repeat) e.preventDefault();
+        else pressedActions.current.keyboard = toggleMonitoring;
+      },
+      onBlur: () => {
+        delete pressedActions.current.keyboard;
+      },
+      onClick: (e) => {
+        const input = e.detail > 0 ? "pointer" : "keyboard";
+        const action = pressedActions.current[input] ?? toggleMonitoring;
+        delete pressedActions.current[input];
+        action();
       }
     },
     monitoring ? "Stop Monitoring" : "Start Monitoring"

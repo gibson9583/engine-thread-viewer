@@ -31,6 +31,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import javax.swing.BorderFactory;
+import javax.swing.DefaultButtonModel;
 import javax.swing.JButton;
 import javax.swing.JComboBox;
 import javax.swing.JFileChooser;
@@ -152,6 +153,22 @@ public class ThreadViewerPanel extends JPanel {
                 TitledBorder.DEFAULT_POSITION));
 
         toggleBtn = new JButton("Start Monitoring");
+        toggleBtn.setModel(new DefaultButtonModel() {
+            private long pressedGeneration;
+            private boolean monitoringOnPress;
+
+            @Override public void setPressed(boolean pressed) {
+                if (pressed && !isPressed()) {
+                    pressedGeneration = generation.get();
+                    monitoringOnPress = monitoring.get();
+                } else if (!pressed && isPressed()
+                        && (pressedGeneration != generation.get() || monitoringOnPress != monitoring.get())) {
+                    // Swing fires the action on release only while the model is armed.
+                    setArmed(false);
+                }
+                super.setPressed(pressed);
+            }
+        });
         toggleBtn.addActionListener(e -> toggleMonitoring());
         retryStopBtn = new JButton("Retry stop");
         retryStopBtn.setVisible(false);
