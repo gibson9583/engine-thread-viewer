@@ -411,62 +411,7 @@ class ThreadViewerPanelTest {
     }
 
     @Test
-    void aHeldCancelCannotCancelAnExplicitlyRetriedStart() throws Exception {
-        CountDownLatch firstActivation = new CountDownLatch(1);
-        CountDownLatch releaseActivation = new CountDownLatch(1);
-        CountDownLatch receivedSnapshot = new CountDownLatch(1);
-        AtomicInteger activations = new AtomicInteger();
-        BlockingQueue<String> controls = new LinkedBlockingQueue<>();
-        AtomicReference<ThreadViewerPanel> panelRef = new AtomicReference<>();
-        var api = new TestServlet() {
-            @Override public MonitoringState activateRun(String runId) throws ClientException {
-                int activation = activations.incrementAndGet();
-                controls.add("activate " + activation);
-                if (activation == 1) {
-                    firstActivation.countDown();
-                    awaitReply(releaseActivation);
-                }
-                return super.activateRun(runId);
-            }
-            @Override public MonitoringState deactivateRun(String runId) throws ClientException {
-                controls.add("deactivate");
-                return super.deactivateRun(runId);
-            }
-            @Override ThreadSnapshot sample() { return snapshot(thread(42, "current", "Current")); }
-        };
-        try {
-            onEdt(() -> {
-                ThreadViewerPanel panel = new ThreadViewerPanel(() -> api);
-                panelRef.set(panel);
-                field(panel, "table", JTable.class).getModel().addTableModelListener(e -> receivedSnapshot.countDown());
-                panel.activateMonitoring();
-            });
-            assertTrue(firstActivation.await(3, TimeUnit.SECONDS));
-            onEdt(() -> {
-                var toggle = field(panelRef.get(), "toggleBtn", JButton.class);
-                assertEquals("Cancel Start", toggle.getText());
-                spaceKey(toggle, false);
-                panelRef.get().deactivateMonitoring();
-                panelRef.get().activateMonitoring();
-                spaceKey(toggle, true);
-                assertEquals("Cancel Start", toggle.getText(), "The held Cancel belongs to the original attempt");
-            });
-            releaseActivation.countDown();
-            assertEquals("activate 1", controls.poll(3, TimeUnit.SECONDS));
-            assertTrue(receivedSnapshot.await(3, TimeUnit.SECONDS));
-            onEdt(() -> assertEquals("Thread 42", field(panelRef.get(), "table", JTable.class).getValueAt(0, 0)));
-            assertTrue(controls.isEmpty());
-            onEdt(() -> panelRef.get().deactivateMonitoring());
-            assertEquals("deactivate", controls.poll(3, TimeUnit.SECONDS));
-            assertTrue(controls.isEmpty());
-        } finally {
-            releaseActivation.countDown();
-            if (panelRef.get() != null) onEdt(() -> panelRef.get().deactivateMonitoring());
-        }
-    }
-
-    @Test
-    void cancelGesturesFollowTheSharedPeerJoinOrderingMatrix() throws Exception {
+    void disabledStartGesturesFollowTheSharedPeerJoinOrderingMatrix() throws Exception {
         var rows = Files.readAllLines(Path.of("..", "test-fixtures", "monitoring-ordering.tsv"));
         for (String row : rows.subList(1, rows.size())) {
             String[] fields = row.split("\t");
@@ -515,7 +460,8 @@ class ThreadViewerPanelTest {
                 assertTrue(lookupEntered.await(3, TimeUnit.SECONDS), row);
                 onEdt(() -> {
                     var button = field(panel.get(), "toggleBtn", JButton.class);
-                    assertEquals("Cancel Start", button.getText());
+                    assertEquals("Start Monitoring", button.getText());
+                    assertFalse(button.isEnabled());
                     monitoringGesture(button, pointer, false);
                 });
                 String replacement = api.peerStartsReplacement();
@@ -525,17 +471,15 @@ class ThreadViewerPanelTest {
                 }
                 onEdt(() -> monitoringGesture(field(panel.get(), "toggleBtn", JButton.class), pointer, true));
                 releaseLookup.countDown();
+                assertTrue(captured.await(3, TimeUnit.SECONDS), row);
                 drainControls(panel.get());
                 String firstCommand = changes.peek();
                 assertEquals(fields[2], firstCommand == null ? "none" : firstCommand, row);
                 assertEquals(Boolean.parseBoolean(fields[3]), api.isActive(), row);
-                if (!joinBeforeRelease) {
-                    onEdt(panel.get()::activateMonitoring);
-                    assertTrue(captured.await(3, TimeUnit.SECONDS), row);
-                }
                 onEdt(() -> {
                     var button = field(panel.get(), "toggleBtn", JButton.class);
                     assertEquals("Stop Monitoring", button.getText());
+                    assertTrue(button.isEnabled());
                     monitoringGesture(button, pointer, false);
                     monitoringGesture(button, pointer, true);
                 });
@@ -550,21 +494,32 @@ class ThreadViewerPanelTest {
     }
 
     @Test
-    void endingTheSessionStopsDispatchedAndUnconfirmedStartsBeforeTheirReply() throws Exception {
+    void endingTheSessionRetiresDispatchedAndUnconfirmedStarts() throws Exception {
         for (boolean reset : List.of(false, true)) {
-            for (boolean cancelFirst : List.of(false, true)) {
+            for (boolean unconfirmed : List.of(false, true)) {
                 var activated = new CountDownLatch(1);
                 var releaseReply = new CountDownLatch(1);
                 var stoppedRuns = new LinkedBlockingQueue<String>();
                 var panel = new AtomicReference<ThreadViewerPanel>();
                 var api = new TestServlet() {
+                    private volatile boolean statusUnavailable;
+
+                    @Override public MonitoringState getMonitoringState() throws ClientException {
+                        if (statusUnavailable) throw new ClientException("Status reply lost");
+                        return super.getMonitoringState();
+                    }
                     @Override public MonitoringState activateRun(String id) throws ClientException {
                         MonitoringState state = super.activateRun(id);
                         activated.countDown();
                         awaitReply(releaseReply);
+                        if (unconfirmed) {
+                            statusUnavailable = true;
+                            throw new ClientException("Start reply lost");
+                        }
                         return state;
                     }
                     @Override public MonitoringState deactivateRun(String id) throws ClientException {
+                        statusUnavailable = false;
                         MonitoringState state = super.deactivateRun(id);
                         stoppedRuns.add(id);
                         return state;
@@ -582,14 +537,16 @@ class ThreadViewerPanelTest {
                     });
                     assertTrue(activated.await(3, TimeUnit.SECONDS));
                     assertTrue(api.isActive());
+                    if (unconfirmed) {
+                        releaseReply.countDown();
+                        drainControls(panel.get());
+                    }
                     onEdt(() -> {
                         var viewer = panel.get();
-                        if (cancelFirst) {
-                            var cancel = field(viewer, "toggleBtn", JButton.class);
-                            assertEquals("Cancel Start", cancel.getText());
-                            cancel.doClick(0);
-                            assertTrue(field(viewer, "retryStopBtn", JButton.class).isVisible());
-                        }
+                        var toggle = field(viewer, "toggleBtn", JButton.class);
+                        assertEquals("Start Monitoring", toggle.getText());
+                        assertEquals(unconfirmed, toggle.isEnabled());
+                        assertEquals(unconfirmed, field(viewer, "retryStopBtn", JButton.class).isVisible());
                         if (reset) viewer.reset();
                         else viewer.stopForSessionEnd();
                         assertEquals("0", stoppedRuns.poll(), "Cleanup must finish before logout or relogin");
@@ -988,7 +945,7 @@ class ThreadViewerPanelTest {
     }
 
     @Test
-    void aCancelPressedDuringLookupAppliesAfterTheSameStartDispatches() throws Exception {
+    void startStaysDisabledUntilActivationIsConfirmed() throws Exception {
         for (boolean pointer : List.of(false, true)) {
             var lookup = new CountDownLatch(1);
             var releaseLookup = new CountDownLatch(1);
@@ -1003,6 +960,7 @@ class ThreadViewerPanelTest {
                     return super.getMonitoringState();
                 }
                 @Override public MonitoringState activateRun(String id) throws ClientException {
+                    commands.add("activate/" + id);
                     MonitoringState state = super.activateRun(id);
                     dispatched.countDown();
                     awaitReply(releaseReply);
@@ -1013,7 +971,7 @@ class ThreadViewerPanelTest {
                     return super.deactivateRun(id);
                 }
                 @Override ThreadSnapshot sample() {
-                    throw new AssertionError("Canceled Start must not poll");
+                    return snapshot(thread(1, "thread", "Thread"));
                 }
             };
             try {
@@ -1025,37 +983,43 @@ class ThreadViewerPanelTest {
                 assertTrue(lookup.await(3, TimeUnit.SECONDS));
                 onEdt(() -> {
                     var toggle = field(panel.get(), "toggleBtn", JButton.class);
-                    assertEquals("Cancel Start", toggle.getText());
+                    assertEquals("Start Monitoring", toggle.getText());
+                    assertFalse(toggle.isEnabled());
                     monitoringGesture(toggle, pointer, false);
+                    monitoringGesture(toggle, pointer, true);
                 });
                 releaseLookup.countDown();
                 assertTrue(dispatched.await(3, TimeUnit.SECONDS));
                 onEdt(() -> {
                     var viewer = panel.get();
                     var toggle = field(viewer, "toggleBtn", JButton.class);
-                    assertEquals("Cancel Start", toggle.getText());
-                    monitoringGesture(toggle, pointer, true);
                     assertEquals("Start Monitoring", toggle.getText());
-                    assertEquals("Start canceled here. The engine may still start this run.",
-                            field(viewer, "statusLabel", JLabel.class).getText());
-                    var recovery = field(viewer, "retryStopBtn", JButton.class);
-                    assertTrue(recovery.isVisible());
-                    recovery.setSize(150, 30);
-                    monitoringGesture(recovery, pointer, false);
+                    assertFalse(toggle.isEnabled());
+                    assertFalse(field(viewer, "retryStopBtn", JButton.class).isVisible());
+                    assertFalse(field(viewer, "refreshBtn", JButton.class).isEnabled());
+                    toggle.doClick(0);
+                    monitoringGesture(toggle, pointer, false);
                 });
                 releaseReply.countDown();
                 drainControls(panel.get());
-                assertTrue(api.isActive());
-                assertTrue(commands.isEmpty());
                 onEdt(() -> {
                     var viewer = panel.get();
-                    assertEquals("Start canceled here. This run is active on the engine.",
-                            field(viewer, "statusLabel", JLabel.class).getText());
-                    assertFalse(field(viewer, "refreshBtn", JButton.class).isEnabled());
-                    monitoringGesture(field(viewer, "retryStopBtn", JButton.class), pointer, true);
+                    var toggle = field(viewer, "toggleBtn", JButton.class);
+                    assertEquals("Stop Monitoring", toggle.getText());
+                    assertTrue(toggle.isEnabled());
+                    assertTrue(field(viewer, "refreshBtn", JButton.class).isEnabled());
+                    monitoringGesture(toggle, pointer, true);
                 });
                 drainControls(panel.get());
-                assertEquals(List.of("deactivate/0"), List.copyOf(commands));
+                assertEquals(List.of("activate/0"), List.copyOf(commands));
+                assertTrue(api.isActive());
+                onEdt(() -> {
+                    var toggle = field(panel.get(), "toggleBtn", JButton.class);
+                    monitoringGesture(toggle, pointer, false);
+                    monitoringGesture(toggle, pointer, true);
+                });
+                drainControls(panel.get());
+                assertEquals(List.of("activate/0", "deactivate/0"), List.copyOf(commands));
                 assertFalse(api.isActive());
             } finally {
                 releaseLookup.countDown();
@@ -1066,7 +1030,7 @@ class ThreadViewerPanelTest {
     }
 
     @Test
-    void aQueuedActivationCanBeCanceledWithoutOfferingAnEngineStop() throws Exception {
+    void endingTheSessionSkipsAQueuedActivation() throws Exception {
         var lookup = new CountDownLatch(1);
         var releaseLookup = new CountDownLatch(1);
         var workerBlocked = new CountDownLatch(1);
@@ -1083,8 +1047,12 @@ class ThreadViewerPanelTest {
                 commands.add("activate/" + id);
                 return super.activateRun(id);
             }
+            @Override public MonitoringState deactivateRun(String id) throws ClientException {
+                commands.add("deactivate/" + id);
+                return super.deactivateRun(id);
+            }
             @Override ThreadSnapshot sample() {
-                throw new AssertionError("Canceled Start must not poll");
+                throw new AssertionError("A finalized session must not start polling");
             }
         };
         try {
@@ -1097,14 +1065,14 @@ class ThreadViewerPanelTest {
                 workerBlocked.countDown();
                 awaitReply(releaseWorker);
             });
-            onEdt(() -> spaceKey(field(panel.get(), "toggleBtn", JButton.class), false));
             releaseLookup.countDown();
             assertTrue(workerBlocked.await(3, TimeUnit.SECONDS));
             onEdt(() -> {
                 var toggle = field(panel.get(), "toggleBtn", JButton.class);
-                assertEquals("Cancel Start", toggle.getText());
-                spaceKey(toggle, true);
                 assertEquals("Start Monitoring", toggle.getText());
+                assertFalse(toggle.isEnabled());
+                panel.get().stopForSessionEnd();
+                assertTrue(toggle.isEnabled());
                 assertFalse(field(panel.get(), "retryStopBtn", JButton.class).isVisible());
             });
             releaseWorker.countDown();
@@ -1119,7 +1087,7 @@ class ThreadViewerPanelTest {
     }
 
     @Test
-    void aLateReplyClearsCanceledStartRecoveryForARetiredRun() throws Exception {
+    void aLateStartReplyLeavesAPeersReplacementRunning() throws Exception {
         var dispatched = new CountDownLatch(1);
         var releaseRequest = new CountDownLatch(1);
         var commands = new LinkedBlockingQueue<String>();
@@ -1139,7 +1107,7 @@ class ThreadViewerPanelTest {
                 return super.deactivateRun(id);
             }
             @Override ThreadSnapshot sample() {
-                throw new AssertionError("Canceled Start must not poll");
+                throw new AssertionError("Start for a retired run must not poll the replacement");
             }
         };
         try {
@@ -1149,18 +1117,19 @@ class ThreadViewerPanelTest {
             });
             assertTrue(dispatched.await(3, TimeUnit.SECONDS));
             onEdt(() -> {
-                field(panel.get(), "toggleBtn", JButton.class).doClick(0);
-                var recovery = field(panel.get(), "retryStopBtn", JButton.class);
-                assertTrue(recovery.isVisible());
-                spaceKey(recovery, false);
+                var toggle = field(panel.get(), "toggleBtn", JButton.class);
+                assertFalse(toggle.isEnabled());
+                spaceKey(toggle, false);
             });
             api.peerReplacesRun();
             releaseRequest.countDown();
             drainControls(panel.get());
             onEdt(() -> {
-                var recovery = field(panel.get(), "retryStopBtn", JButton.class);
-                assertFalse(recovery.isVisible());
-                spaceKey(recovery, true);
+                var toggle = field(panel.get(), "toggleBtn", JButton.class);
+                assertEquals("Start Monitoring", toggle.getText());
+                assertTrue(toggle.isEnabled());
+                assertFalse(field(panel.get(), "retryStopBtn", JButton.class).isVisible());
+                spaceKey(toggle, true);
                 assertFalse(field(panel.get(), "refreshBtn", JButton.class).isEnabled());
             });
             assertTrue(commands.isEmpty());
@@ -1172,61 +1141,65 @@ class ThreadViewerPanelTest {
     }
 
     @Test
-    void aCommittedStartWithALostReplyCanBeFollowedOrExplicitlyStoppedAfterCancel() throws Exception {
-        for (boolean stopWhileStarting : List.of(false, true)) {
-            var activated = new CountDownLatch(1);
-            var releaseReply = new CountDownLatch(1);
-            var captured = new CountDownLatch(1);
-            var stopped = new CountDownLatch(1);
-            var panel = new AtomicReference<ThreadViewerPanel>();
-            var servlet = new TestServlet() {
-                @Override public MonitoringState activateRun(String id) throws ClientException {
-                    super.activateRun(id);
-                    activated.countDown();
-                    awaitReply(releaseReply);
-                    throw new ClientException("Activation acknowledgement lost");
+    void aLostStartReplyKeepsStartDisabledUntilTheEngineConfirmsTheRun() throws Exception {
+        var reconciliation = new CountDownLatch(1);
+        var releaseReconciliation = new CountDownLatch(1);
+        var captured = new CountDownLatch(1);
+        var stopped = new CountDownLatch(1);
+        var panel = new AtomicReference<ThreadViewerPanel>();
+        var servlet = new TestServlet() {
+            private boolean reconcileStart;
+
+            @Override public MonitoringState getMonitoringState() throws ClientException {
+                if (reconcileStart) {
+                    reconcileStart = false;
+                    reconciliation.countDown();
+                    awaitReply(releaseReconciliation);
                 }
-                @Override public MonitoringState deactivateRun(String id) throws ClientException {
-                    assertEquals("0", id);
-                    var state = super.deactivateRun(id);
-                    stopped.countDown();
-                    return state;
-                }
-                @Override ThreadSnapshot sample() {
-                    captured.countDown();
-                    return snapshot(thread(1, "channel", "Channel"));
-                }
-            };
-            try {
-                onEdt(() -> {
-                    panel.set(new ThreadViewerPanel(() -> servlet));
-                    panel.get().activateMonitoring();
-                });
-                assertTrue(activated.await(3, TimeUnit.SECONDS));
-                if (stopWhileStarting) onEdt(() -> {
-                    var viewer = panel.get();
-                    field(viewer, "toggleBtn", JButton.class).doClick(0);
-                    var stop = field(viewer, "retryStopBtn", JButton.class);
-                    assertTrue(stop.isVisible());
-                    assertEquals("Stop this run", stop.getText());
-                });
-                releaseReply.countDown();
-                if (stopWhileStarting) {
-                    drainControls(panel.get());
-                    assertTrue(servlet.isActive());
-                    assertEquals(1, stopped.getCount());
-                    onEdt(() -> field(panel.get(), "retryStopBtn", JButton.class).doClick(0));
-                } else {
-                    assertTrue(captured.await(3, TimeUnit.SECONDS));
-                    onEdt(() -> panel.get().deactivateMonitoring());
-                }
-                assertTrue(stopped.await(3, TimeUnit.SECONDS));
-                assertFalse(servlet.isActive());
-                assertEquals(stopWhileStarting ? 1 : 0, captured.getCount());
-            } finally {
-                releaseReply.countDown();
-                if (panel.get() != null) onEdt(() -> panel.get().deactivateMonitoring());
+                return super.getMonitoringState();
             }
+            @Override public MonitoringState activateRun(String id) throws ClientException {
+                super.activateRun(id);
+                reconcileStart = true;
+                throw new ClientException("Activation acknowledgement lost");
+            }
+            @Override public MonitoringState deactivateRun(String id) throws ClientException {
+                assertEquals("0", id);
+                var state = super.deactivateRun(id);
+                stopped.countDown();
+                return state;
+            }
+            @Override ThreadSnapshot sample() {
+                captured.countDown();
+                return snapshot(thread(1, "channel", "Channel"));
+            }
+        };
+        try {
+            onEdt(() -> {
+                panel.set(new ThreadViewerPanel(() -> servlet));
+                panel.get().activateMonitoring();
+            });
+            assertTrue(reconciliation.await(3, TimeUnit.SECONDS));
+            onEdt(() -> {
+                var toggle = field(panel.get(), "toggleBtn", JButton.class);
+                assertEquals("Start Monitoring", toggle.getText());
+                assertFalse(toggle.isEnabled());
+                toggle.doClick(0);
+                assertFalse(field(panel.get(), "retryStopBtn", JButton.class).isVisible());
+            });
+            releaseReconciliation.countDown();
+            assertTrue(captured.await(3, TimeUnit.SECONDS));
+            onEdt(() -> {
+                var toggle = field(panel.get(), "toggleBtn", JButton.class);
+                assertEquals("Stop Monitoring", toggle.getText());
+                assertTrue(toggle.isEnabled());
+                toggle.doClick(0);
+            });
+            assertTrue(stopped.await(3, TimeUnit.SECONDS));
+            assertFalse(servlet.isActive());
+        } finally {
+            releaseReconciliation.countDown();
+            if (panel.get() != null) onEdt(panel.get()::deactivateMonitoring);
         }
     }
 
@@ -1271,7 +1244,7 @@ class ThreadViewerPanelTest {
                 onEdt(() -> {
                     var toggle = field(panel.get(), "toggleBtn", JButton.class);
                     spaceKey(toggle, true);
-                    assertEquals("Start Monitoring", toggle.getText(), "A held Stop must not retry a failed Start");
+                    assertEquals("Start Monitoring", toggle.getText(), "A press during a pending Start must not retry a failed Start");
                 });
             }
             onEdt(() -> {

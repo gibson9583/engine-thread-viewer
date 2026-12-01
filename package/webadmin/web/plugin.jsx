@@ -250,66 +250,31 @@ function followRun(runId) {
     fetchSnapshot();
 }
 
-function restoreUnresolvedRun(control) {
-    const { phase, ...details } = control;
-    const reply = control.cancellation?.reply;
-    if (reply && reply.runId !== control.runId) {
-        setControl('idle', { notice: reply.active ? 'superseded' : 'ended' });
-    } else {
-        setControl(phase, details);
-    }
-}
-
-function canceledStartFor(attempt) {
-    const control = store.control;
-    if (control.cancellation?.attemptId === attempt.attemptId) return control;
-    const { unresolved } = control;
-    return unresolved?.cancellation?.attemptId === attempt.attemptId ? unresolved : null;
-}
-
-function confirmCanceledStart(attempt, state) {
-    const control = canceledStartFor(attempt);
-    if (!control || (state.runId === control.runId && !state.active)) return;
-    control.cancellation.reply = state;
-    // A canceled retry lookup can restore the original attempt with this reply.
-    if (store.control !== control) return;
-    if (state.runId !== control.runId) {
-        setControl('idle', { notice: state.active ? 'superseded' : 'ended' });
-    }
-    emit();
-}
-
 async function startMonitoring(from) {
     if (store.control !== from || !canStart(from)) return;
-    const unresolved = from.phase !== 'idle' ? from : null;
     invalidateSampleRequests();
-    const attemptId = Symbol();
-    let attempt = setControl('starting', { attemptId, unresolved });
+    const attempt = setControl('starting');
+    let runId;
     emit();
     try {
         let state = await readMonitoringState();
         if (store.control !== attempt) return;
         if (from.phase === 'stopUnconfirmed' && state.runId === from.runId) {
             // A timed-out Stop may still arrive for this ID after the state read.
-            restoreUnresolvedRun(from);
+            setControl(from.phase, { runId: from.runId });
         } else if (from.phase === 'startUnconfirmed' && state.runId !== from.runId) {
             setControl('idle', { notice: state.active ? 'superseded' : 'ended' });
         } else if (state.active) {
             followRun(state.runId);
         } else {
-            const runId = state.runId;
-            attempt = setControl('starting', { attemptId, runId });
-            emit();
+            runId = state.runId;
             try {
                 state = await changeRun(runId, 'activate');
             } catch {
-                if (store.control !== attempt && !canceledStartFor(attempt)) return;
+                if (store.control !== attempt) return;
                 state = await readMonitoringState();
             }
-            if (store.control !== attempt) {
-                confirmCanceledStart(attempt, state);
-                return;
-            }
+            if (store.control !== attempt) return;
             if (state.runId !== runId) {
                 setControl('idle', { notice: state.active ? 'superseded' : 'ended' });
             } else if (state.active) {
@@ -320,29 +285,16 @@ async function startMonitoring(from) {
         }
     } catch (e) {
         if (store.control !== attempt) return;
-        if (attempt.runId) {
-            setControl('startUnconfirmed', { runId: attempt.runId });
-        } else if (unresolved) {
-            restoreUnresolvedRun(unresolved);
+        if (runId) {
+            setControl('startUnconfirmed', { runId });
+        } else if (from.phase !== 'idle') {
+            setControl(from.phase, { runId: from.runId });
         } else {
             setControl('idle');
             if (notInstalled(e)) store.notInstalledStatus = e.status;
             else toast('Failed to activate thread monitoring: ' + e.message, 'error');
         }
     }
-    emit();
-}
-
-function cancelStart(pressed) {
-    const attempt = store.control;
-    if (attempt.phase !== 'starting' || attempt.attemptId !== pressed.attemptId) return;
-    if (attempt.runId) {
-        setControl('startUnconfirmed', {
-            runId: attempt.runId,
-            cancellation: { attemptId: attempt.attemptId, reply: null }
-        });
-    } else if (attempt.unresolved) restoreUnresolvedRun(attempt.unresolved);
-    else setControl('idle');
     emit();
 }
 
@@ -786,8 +738,8 @@ function ThreadRow({ t }) {
 function controlButtonProps(control, action, presses) {
     const intent = { control, action };
     const dispatch = press => {
-        if (press && (press.action === cancelStart || press.control === store.control)) {
-            return press.action(press.control);
+        if (press?.control === store.control) {
+            return press.action?.(press.control);
         }
     };
     return {
@@ -848,10 +800,11 @@ function ThreadViewerTab() {
     const monitoring = phase === 'active';
     const starting = phase === 'starting';
     const stopping = phase === 'stopping';
+    const pending = starting || stopping;
     const unresolvedRun = phase === 'startUnconfirmed' || phase === 'stopUnconfirmed';
     const pressedActions = React.useRef({});
-    const mainAction = monitoring ? stopMonitoring : starting ? cancelStart : startMonitoring;
-    const mainLabel = monitoring ? 'Stop Monitoring' : starting ? 'Cancel Start' : 'Start Monitoring';
+    const mainAction = pending ? null : monitoring ? stopMonitoring : startMonitoring;
+    const mainLabel = monitoring ? 'Stop Monitoring' : 'Start Monitoring';
 
     const setFilter = (key, value) => {
         store.filters = { ...store.filters, [key]: value };
@@ -885,10 +838,6 @@ function ThreadViewerTab() {
         status = 'Starting monitoring…';
     } else if (stopping) {
         status = 'Stopping monitoring on the engine…';
-    } else if (control.cancellation) {
-        status = control.cancellation.reply?.active
-            ? 'Start canceled here. This run is active on the engine.'
-            : 'Start canceled here. The engine may still start this run.';
     } else if (unresolvedRun || notice) {
         status = {
             startUnconfirmed: 'The engine has not confirmed the start. Start again or stop this run.',
@@ -922,8 +871,8 @@ function ThreadViewerTab() {
     return (
         <div className="thread-viewer-panel flex flex-col h-full min-h-0">
             <div className="taskbar thread-viewer-toolbar">
-                <button type="button" className={'btn btn-sm ' + (monitoring || starting ? '' : 'btn-primary')}
-                    aria-disabled={stopping || undefined} {...controlButtonProps(control, mainAction, pressedActions)}>
+                <button type="button" className={'btn btn-sm ' + (monitoring || pending ? '' : 'btn-primary')}
+                    aria-disabled={pending || undefined} {...controlButtonProps(control, mainAction, pressedActions)}>
                     {mainLabel}
                 </button>
                 <button type="button" className="btn btn-sm" disabled={!monitoring}

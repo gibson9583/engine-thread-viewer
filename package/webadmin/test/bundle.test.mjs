@@ -606,7 +606,7 @@ function monitoringButton(f) {
     // One mounted tab keeps the same ref while React updates the button's handlers.
     let ref;
     f.platform.React.useRef = current => ref ??= { current };
-    return (label = { active: 'Stop Monitoring', starting: 'Cancel Start' }[f.store.control.phase] ?? 'Start Monitoring') =>
+    return (label = f.store.control.phase === 'active' ? 'Stop Monitoring' : 'Start Monitoring') =>
         collect(f.ThreadViewerTab(), n => n.type === 'button' && n.children.includes(label))[0].props;
 }
 
@@ -614,17 +614,15 @@ const orderingCases = readFileSync(new URL('../../../test-fixtures/monitoring-or
     .trim().split('\n').slice(1).map(row => row.split('\t'));
 
 for (const [input, transition, firstCommand, expectedActive] of orderingCases) {
-    test(`Cancel Start with ${input}: peer join ${transition}`, async () => {
+    test(`a ${input} press during Start cannot stop a peer run that joins ${transition}`, async () => {
         const f = fixture();
         const button = monitoringButton(f);
         const peer = { runId: 'peer', active: true };
         let state = peer;
         let deliver;
-        f.api.get = path => {
-            if (path !== monitoringPath) return Promise.resolve(wireCapture(state, memorySample(1000, MB)));
-            if (!deliver) return new Promise(resolve => { deliver = resolve; });
-            return Promise.resolve(state);
-        };
+        f.api.get = path => path === monitoringPath
+            ? new Promise(resolve => { deliver = resolve; })
+            : Promise.resolve(wireCapture(state, memorySample(1000, MB)));
         const writes = [];
         f.api.post = async path => {
             writes.push(path);
@@ -633,164 +631,114 @@ for (const [input, transition, firstCommand, expectedActive] of orderingCases) {
         };
 
         const start = button().onClick({ detail: 0 });
-        const cancel = button('Cancel Start');
+        const pending = button('Start Monitoring');
+        assert.equal(pending['aria-disabled'], true);
         const element = {};
         const pointerEvent = { currentTarget: element, pointerId: 1 };
-        if (input === 'pointer') cancel.onPointerDown({ ...pointerEvent, button: 0 });
-        else cancel.onKeyDown(keyEvent(' ', { currentTarget: element }));
+        if (input === 'pointer') pending.onPointerDown({ ...pointerEvent, button: 0 });
+        else pending.onKeyDown(keyEvent(' ', { currentTarget: element }));
+        await pending.onClick({ detail: 0 });
         if (transition === 'beforeRelease') {
             deliver(state);
             await start;
             assert.equal(f.store.control.phase, 'active');
         }
 
-        if (input === 'pointer') button().onClick({ ...pointerEvent, detail: 1 });
-        else button().onKeyUp(keyEvent(' ', { currentTarget: element }));
+        if (input === 'pointer') await button().onClick({ ...pointerEvent, detail: 1 });
+        else await button().onKeyUp(keyEvent(' ', { currentTarget: element }));
         if (transition === 'afterRelease') {
+            assert.equal(f.store.control.phase, 'starting');
             deliver(state);
             await start;
-            assert.equal(f.store.control.phase, 'idle');
-            await button('Start Monitoring').onClick({ detail: 0 });
         }
 
         assert.equal(writes[0] ?? 'none', firstCommand);
         assert.equal(state.active, expectedActive === 'true');
         assert.equal(f.store.control.runId, peer.runId);
+        assert.equal(button('Stop Monitoring')['aria-disabled'], undefined);
         await button('Stop Monitoring').onClick({ detail: 0 });
         assert.deepEqual(writes, [monitoringPath + '/peer/deactivate']);
     });
 }
 
-for (const input of ['pointer', 'space']) {
-    test(`held Cancel with ${input} remains valid across dispatch for the same Start`, async () => {
-        const f = fixture();
-        const button = monitoringButton(f);
-        const writes = [];
-        let deliverLookup;
-        let deliverActivation;
-        f.api.get = path => path === monitoringPath
-            ? new Promise(resolve => { deliverLookup = resolve; })
-            : Promise.resolve(wireSample(1000, MB));
-        f.api.post = path => {
-            writes.push(path);
-            return path.endsWith('/activate')
-                ? new Promise(resolve => { deliverActivation = resolve; })
-                : Promise.resolve(confirmControl(path));
-        };
-        const start = button().onClick({ detail: 0 });
-        const press = (props, event) => input === 'pointer'
-            ? props.onPointerDown({ ...event, button: 0 })
-            : props.onKeyDown(keyEvent(' ', event));
-        const release = (props, event) => input === 'pointer'
-            ? props.onClick({ ...event, detail: 1 })
-            : props.onKeyUp(keyEvent(' ', event));
-        const cancelEvent = { currentTarget: {}, pointerId: 1 };
-        press(button('Cancel Start'), cancelEvent);
-        deliverLookup(inactiveRun);
-        await new Promise(setImmediate);
-        assert.deepEqual(writes, [monitoringPath + '/next/activate']);
-        release(button('Cancel Start'), cancelEvent);
-        assert.match(textContent(f.ThreadViewerTab()), /Start canceled here\. The engine may still start this run\./);
-
-        const stopEvent = { currentTarget: {}, pointerId: 1 };
-        press(button('Stop this run'), stopEvent);
-        deliverActivation({ ...inactiveRun, active: true });
-        await start;
-        assert.match(textContent(f.ThreadViewerTab()), /Start canceled here\. This run is active on the engine\./);
-        assert.equal(f.timers.size, 0);
-        assert.deepEqual(writes, [monitoringPath + '/next/activate']);
-
-        await release(button('Stop this run'), stopEvent);
-        assert.deepEqual(writes, [monitoringPath + '/next/activate', monitoringPath + '/next/deactivate']);
-    });
-}
-
-test('a late activation reply clears only its own canceled recovery for a retired run', async () => {
+test('Start stays disabled through activation and reconciliation of a lost reply', async () => {
     const f = fixture();
     const button = monitoringButton(f);
-    const replies = [];
-    const writes = [];
-    f.api.get = withInactiveRun(async () => wireSample(1000, MB));
-    f.api.post = path => {
-        writes.push(path);
-        return new Promise(resolve => replies.push(resolve));
+    const calls = [];
+    let resolveLookup;
+    let rejectActivation;
+    f.api.get = path => {
+        calls.push(path);
+        return path === monitoringPath
+            ? new Promise(resolve => { resolveLookup = resolve; })
+            : Promise.resolve(wireSample(1000, MB));
     };
-    const start = button().onClick({ detail: 0 });
-    await new Promise(setImmediate);
-    button('Cancel Start').onClick({ detail: 0 });
-    const retryStart = button().onClick({ detail: 0 });
-    await new Promise(setImmediate);
-    button('Cancel Start').onClick({ detail: 0 });
+    f.api.post = path => {
+        calls.push(path);
+        return new Promise((_, reject) => { rejectActivation = reject; });
+    };
+    const assertPending = async () => {
+        const pending = button('Start Monitoring');
+        assert.equal(pending['aria-disabled'], true);
+        assert.match(textContent(f.ThreadViewerTab()), /Starting monitoring/);
+        await pending.onClick({ detail: 0 });
+        assert.equal(f.store.control.phase, 'starting');
+    };
 
-    const replacement = { runId: 'replacement', active: true };
-    replies[0](replacement);
+    const start = button().onClick({ detail: 0 });
+    await assertPending();
+    assert.deepEqual(calls, [monitoringPath]);
+    resolveLookup(inactiveRun);
+    await new Promise(setImmediate);
+    await assertPending();
+    const activate = monitoringPath + '/next/activate';
+    assert.deepEqual(calls, [monitoringPath, activate]);
+    rejectActivation(new Error('Start reply lost'));
+    await new Promise(setImmediate);
+    await assertPending();
+    assert.deepEqual(calls, [monitoringPath, activate, monitoringPath]);
+    resolveLookup({ ...inactiveRun, active: true });
     await start;
-    assert.match(textContent(f.ThreadViewerTab()), /The engine may still start this run/);
-    assert.equal(f.store.control.runId, inactiveRun.runId);
-    replies[1](replacement);
-    await retryStart;
-    assert.equal(f.store.control.phase, 'idle');
-    assert.match(textContent(f.ThreadViewerTab()), /newer monitoring run/);
-    assert.deepEqual(writes, [monitoringPath + '/next/activate', monitoringPath + '/next/activate']);
-    assert.equal(f.timers.size, 0);
+    assert.equal(button('Stop Monitoring')['aria-disabled'], undefined);
+    assert.deepEqual(calls, [monitoringPath, activate, monitoringPath, monitoringPath + '/next/threads']);
 });
 
-test('Cancel during a retry lookup restores the original Start confirmation', async () => {
-    for (const retired of [false, true]) {
+test('a reply for a retired activation or a signed-out viewer cannot start capture', async () => {
+    for (const signOut of [false, true]) {
         const f = fixture();
         const button = monitoringButton(f);
-        const writes = [];
-        let reads = 0;
-        let deliverRetryLookup;
         let deliverActivation;
-        f.api.get = () => ++reads === 1
-            ? Promise.resolve(inactiveRun)
-            : new Promise(resolve => { deliverRetryLookup = resolve; });
-        f.api.post = path => {
-            writes.push(path);
-            return new Promise(resolve => { deliverActivation = resolve; });
+        let reads = 0;
+        f.api.get = async () => {
+            reads++;
+            return inactiveRun;
         };
-        const original = button().onClick({ detail: 0 });
+        f.api.post = () => new Promise(resolve => { deliverActivation = resolve; });
+        const start = button().onClick({ detail: 0 });
         await new Promise(setImmediate);
-        button('Cancel Start').onClick({ detail: 0 });
-        const retry = button().onClick({ detail: 0 });
-        const reply = { runId: retired ? 'replacement' : inactiveRun.runId, active: true };
-        deliverActivation(reply);
-        await original;
-        assert.equal(f.store.control.phase, 'starting');
-
-        button('Cancel Start').onClick({ detail: 0 });
-        deliverRetryLookup(reply);
-        await retry;
-        assert.equal(f.store.control.phase, retired ? 'idle' : 'startUnconfirmed');
-        assert.match(textContent(f.ThreadViewerTab()), retired
-            ? /newer monitoring run/
-            : /Start canceled here\. This run is active on the engine\./);
-        assert.deepEqual(writes, [monitoringPath + '/next/activate']);
+        if (signOut) f.resetSession();
+        deliverActivation({ runId: signOut ? inactiveRun.runId : 'replacement', active: true });
+        await start;
+        assert.equal(f.store.control.phase, 'idle');
+        assert.equal(button('Start Monitoring')['aria-disabled'], undefined);
+        assert.equal(reads, 1);
         assert.equal(f.timers.size, 0);
+        if (!signOut) assert.match(textContent(f.ThreadViewerTab()), /newer monitoring run/);
     }
 });
 
-test('Cancel after dispatch keeps its exact run available for an explicit Stop', async () => {
+test('a canceled pointer gesture cannot stop an unconfirmed run', async () => {
     const f = fixture();
     const button = monitoringButton(f);
     const posts = [];
-    let deliver;
-    f.api.get = withInactiveRun(async () => wireSample(1000, MB));
-    f.api.post = path => {
+    f.api.get = async () => inactiveRun;
+    f.api.post = async path => {
         posts.push(path);
-        if (path.endsWith('/activate')) return new Promise(resolve => { deliver = resolve; });
+        if (path.endsWith('/activate')) throw new Error('Start reply lost');
         return confirmControl(path);
     };
-    const start = button().onClick({ detail: 0 });
-    await new Promise(setImmediate);
-    button('Cancel Start').onClick({ detail: 0 });
-    deliver({ ...inactiveRun, active: true });
-    await start;
+    await button().onClick({ detail: 0 });
     assert.equal(f.store.control.phase, 'startUnconfirmed');
-    assert.equal(f.store.control.runId, inactiveRun.runId);
-    assert.deepEqual(posts, [monitoringPath + '/next/activate']);
-
     const retry = button('Stop this run');
     retry.onPointerDown({ button: 0, pointerId: 1 });
     retry.onPointerCancel({ pointerId: 1 });
