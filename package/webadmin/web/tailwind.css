@@ -21,17 +21,6 @@
 }
 @source "./plugin.jsx";
 
-/* Reserve a channel header and row, including the dashboard's card padding.
-   The automatic dock yields when filters wrap and keeps enough height to
-   scroll its own content. An inline height belongs to the host splitter. */
-.dash-content:has(~ .dash-dock:not([style*="height:"]) .thread-viewer-panel) {
-  min-block-size: 7rem;
-}
-.dash-dock:not([style*="height:"]):has(.thread-viewer-panel) {
-  flex: 0 1 auto;
-  height: clamp(min(18rem, 65%), 52%, 28rem);
-  min-height: 9rem;
-}
 .thread-viewer-panel {
   container: thread-viewer / size;
 }
@@ -122,59 +111,32 @@
 .thread-viewer-heap + .thread-viewer-table-viewport {
   min-block-size: calc(3.5rem + 2 * var(--head-pad-y, 7px) + 2 * var(--row-pad-y, 5px));
 }
-.thread-viewer-heap-header, .thread-viewer-heap-summary {
+.thread-viewer-heap-summary {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 12px;
-}
-.thread-viewer-heap-header {
-  min-block-size: 34px;
   padding: 4px 8px;
 }
 .thread-viewer-heap-summary strong {
   color: var(--text);
 }
-.thread-viewer-heap-controls {
-  min-inline-size: 0;
-  margin-inline-start: auto;
-}
-.thread-viewer-sampling {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: end;
-  align-items: flex-start;
-  gap: 4px 10px;
-  margin: 0;
-}
-.thread-viewer-sampling-field {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.thread-viewer-sampling-field > label {
+.thread-viewer-heap-toggle {
+  appearance: none;
   display: inline-flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-}
-.thread-viewer-sampling-field input[type="number"] {
-  inline-size: 4.5rem;
-  min-inline-size: 0;
-  block-size: 25px;
-  padding: 3px 5px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
   font: inherit;
-  font-variant-numeric: tabular-nums;
+  cursor: pointer;
 }
-.thread-viewer-sampling-field input[type="number"]:focus-visible {
+.thread-viewer-heap-toggle:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
-}
-.thread-viewer-sampling-field input[type="number"][aria-invalid="true"] {
-  border-color: var(--err);
-}
-.thread-viewer-sampling-error {
-  color: var(--err);
+  border-radius: 2px;
 }
 .thread-viewer-heap-history {
   margin: 0;
@@ -228,13 +190,6 @@
 .thread-viewer-heap-committed::before { border-top: 2px dashed var(--text-dim); }
 
 @container thread-viewer-heap (max-width: 42rem) {
-  .thread-viewer-heap-controls {
-    flex-basis: 100%;
-    margin-inline-start: 0;
-  }
-  .thread-viewer-sampling {
-    justify-content: start;
-  }
   .thread-viewer-heap-chart {
     block-size: 60px;
   }
@@ -246,13 +201,13 @@
   }
 }
 /* Keep the chart and a thread row in view together in a shallow dock. The
-   summary and sampling fields share one scrollable row at this size. */
+   summary stays on one scrollable row at this size. */
 @container thread-viewer (max-height: 18rem) {
-  .thread-viewer-heap-header {
+  .thread-viewer-heap-summary {
     flex-wrap: nowrap;
     overflow-x: auto;
   }
-  .thread-viewer-heap-header > * {
+  .thread-viewer-heap-summary > * {
     flex: none;
   }
   .thread-viewer-heap-chart {

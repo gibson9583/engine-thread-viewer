@@ -1,7 +1,5 @@
 /* Pure snapshot helpers shared by rendering, filtering and regression tests. */
 
-import { SAMPLING_FIELDS } from './sampling-settings.js';
-
 export const CATEGORIES = [
     'Channel Processing', 'Channel Management', 'Executor', 'Database Pool',
     'HTTP / Servlet', 'Event System', 'Plugin', 'Scheduler', 'JMX / Management',
@@ -35,8 +33,8 @@ const str = value => value === undefined || value === null || value === '' ? nul
 const id = value => str(value)?.toLowerCase() ?? null;
 const BYTES_PER_MB = 1_000_000;
 const BYTES_PER_MIB = 1024 ** 2;
-const MAX_HEAP_HISTORY_MINUTES = SAMPLING_FIELDS.historyMinutes.max;
-const HEAP_HISTORY_LIMIT = MAX_HEAP_HISTORY_MINUTES * 60 / SAMPLING_FIELDS.intervalSeconds.min + 1;
+const HEAP_HISTORY_MILLIS = 5 * 60_000;
+const HEAP_HISTORY_LIMIT = 60;
 
 function nullableCounter(value) {
     if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value))) return null;
@@ -150,14 +148,8 @@ export function appendHeapSample(history, snapshot) {
         history = history.slice(0, -1);
     }
     const samples = [...history, { jvmStartTimeMillis, sampleUptimeMillis, heapUsedBytes, heapCommittedBytes }];
-    return heapHistoryWithin(samples, MAX_HEAP_HISTORY_MINUTES).slice(-HEAP_HISTORY_LIMIT);
-}
-
-export function heapHistoryWithin(history, minutes) {
-    if (!history.length) return history;
-    const cutoff = history.at(-1).sampleUptimeMillis - minutes * 60_000;
-    const first = history.findIndex(point => point.sampleUptimeMillis >= cutoff);
-    return first > 0 ? history.slice(first) : history;
+    const cutoff = sampleUptimeMillis - HEAP_HISTORY_MILLIS;
+    return samples.filter(point => point.sampleUptimeMillis >= cutoff).slice(-HEAP_HISTORY_LIMIT);
 }
 
 const heapNumber = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });

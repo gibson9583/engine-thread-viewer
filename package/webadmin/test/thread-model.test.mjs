@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { decodeSnapshot as normalizeSnapshot, preserveAllocationCounters, channelOptions, categoryOptions, filterThreads,
-    detailText, addAllocationRates, appendHeapSample, heapHistoryWithin } from '../web/thread-model.js';
+    detailText, addAllocationRates, appendHeapSample } from '../web/thread-model.js';
 
 import { asList } from './wire-fixture.mjs';
 
@@ -168,34 +168,24 @@ test('calculates allocation from actual JVM elapsed time and keeps unavailable r
     assert.equal(returned.threads[0].allocatedMBPerSecond, null);
 });
 
-test('chart window selects existing data without discarding the longer history', () => {
+test('heap history keeps the last five minutes and at most 60 samples, as Swing does', () => {
     let history = [];
     for (let index = 0; index < 70; index++) history = appendHeapSample(history, memorySample(index * 5000));
-    assert.equal(history.length, 70);
-    assert.equal(heapHistoryWithin(history, 5).length, 61);
-    assert.equal(heapHistoryWithin(history, 5)[0].sampleUptimeMillis, 45000);
-    assert.equal(heapHistoryWithin(history, 1).length, 13);
-    assert.equal(heapHistoryWithin(history, 30).length, 70);
+    assert.equal(history.length, 60);
+    assert.equal(history[0].sampleUptimeMillis, 50000);
     assert.equal(history.at(-1).sampleUptimeMillis, 345000);
 
     history = appendHeapSample(history, { ...memorySample(345000), heapUsedBytes: MiB });
-    assert.equal(history.length, 70);
+    assert.equal(history.length, 60);
     assert.equal(history.at(-1).heapUsedBytes, MiB);
-    history = appendHeapSample(history, memorySample(2146000));
-    assert.equal(history.length, 1);
+    history = appendHeapSample(history, memorySample(645000));
+    assert.deepEqual(history.map(point => point.sampleUptimeMillis), [345000, 645000]);
     history = appendHeapSample(history, memorySample(5000, undefined, 2000));
     assert.equal(history[0].jvmStartTimeMillis, 2000);
     assert.equal(history.length, 1);
-});
 
-test('heap retention fits a 30-minute window at one second and bounds extra manual refreshes', () => {
-    let history = [];
-    for (let index = 0; index <= 1800; index++) history = appendHeapSample(history, memorySample(index * 1000));
-    assert.equal(history.length, 1801);
-    assert.equal(history[0].sampleUptimeMillis, 0);
-
-    history = appendHeapSample(history, memorySample(1800500));
-    history = appendHeapSample(history, memorySample(1800999));
-    assert.equal(history.length, 1801);
-    assert.equal(history[0].sampleUptimeMillis, 2000);
+    let refreshed = [];
+    for (let index = 0; index < 100; index++) refreshed = appendHeapSample(refreshed, memorySample(index * 1000));
+    assert.equal(refreshed.length, 60);
+    assert.equal(refreshed[0].sampleUptimeMillis, 40000);
 });

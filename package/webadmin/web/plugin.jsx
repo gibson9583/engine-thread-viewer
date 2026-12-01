@@ -40,15 +40,14 @@ import { TV_CSS } from './tv-css.generated.js';
 import { asBool, decodeSnapshot, preserveAllocationCounters, channelOptions,
     categoryOptions, associationLabel, filterThreads, formatTimeMs, formatTimeNanos,
     attributionLines, detailText, addAllocationRates, appendHeapSample, formatHeapBytes,
-    formatAllocationRate, heapHistoryWithin } from './thread-model.js';
-import { DEFAULT_SAMPLING, SAMPLING_FIELDS, isSamplingValue, latestRecord, localSamplingRecord,
-    overflowSamplingRecord, clearPendingSampling, pendingSamplingKey, samplingEdit, samplingKey, verifiedServerId } from './sampling-settings.js';
+    formatAllocationRate } from './thread-model.js';
 
 const React = platform.React;
 const api = platform.api;
 const { h, modal, toast, downloadFile, fmtDate } = platform.ui;
 
 const EXT = '/extensions/threadviewer';
+const POLL_MS = 5000;
 const STYLE_ID = 'thread-viewer-style';
 
 const STATES = ['RUNNABLE', 'WAITING', 'TIMED_WAITING', 'BLOCKED', 'NEW', 'TERMINATED'];
@@ -65,9 +64,6 @@ const normalizeSnapshot = raw => decodeSnapshot(raw, api.asList);
 
 /* ---- monitoring session (module scope — survives tab re-mounts) ---------- */
 
-const INITIAL_SETTINGS_RETRY_MS = 5_000;
-const MAX_SETTINGS_RETRY_MS = 60_000;
-
 const store = {
     monitoring: false,
     starting: false,
@@ -78,17 +74,9 @@ const store = {
     allocationBaseline: null,
     heapHistory: [],
     heapHistoryGeneration: null,
-    sampling: DEFAULT_SAMPLING,
-    samplingKey: null,
-    samplingLookup: null,
-    samplingSession: null,
-    samplingSaveState: {},
-    samplingRetryTimer: null,
-    samplingRetryDelay: INITIAL_SETTINGS_RETRY_MS,
-    samplingEdits: {},
-    samplingReservations: {},
+    heapExpanded: false,
     mountedViews: 0,
-    samplingGeneration: 0,
+    generation: 0,
     error: null,           // last fetch error message
     notInstalledStatus: null,
     // Filters, sort and selection survive re-mounts too (the tab re-mounts on every
@@ -152,209 +140,19 @@ function clearPoll() {
 
 function armPoll() {
     clearPoll();
-    store.timer = setTimeout(fetchSnapshot, store.sampling.intervalSeconds * 1000);
+    store.timer = setTimeout(fetchSnapshot, POLL_MS);
 }
 
-function samplingUserId() {
+function signedInUserId() {
     const id = platform.store?.getState?.('user')?.id;
     return id != null && id !== '' ? String(id) : null;
-}
-
-function activeSamplingSession() {
-    const userId = samplingUserId();
-    if (!userId) return null;
-    const pendingKey = pendingSamplingKey(userId);
-    const session = store.samplingSession ??= {
-        userId, pendingKey, verifiedKey: samplingKey(verifiedServerId(pendingKey), userId)
-    };
-    return session.userId === userId && session.pendingKey === pendingKey ? session : null;
-}
-
-function samplingWriteKey(session) {
-    return store.samplingKey || session.verifiedKey || session.pendingKey;
-}
-
-function applySamplingSettings(settings) {
-    const intervalChanged = store.sampling.intervalSeconds !== settings.intervalSeconds;
-    store.sampling = settings;
-    if (intervalChanged && store.monitoring && !store.fetching) armPoll();
-    emit();
-}
-
-function needsSettingsRetry() {
-    return store.mountedViews > 0 || (!store.samplingKey &&
-        (Object.keys(store.samplingEdits).length > 0 || Object.keys(store.samplingReservations).length > 0));
-}
-
-function clearSettingsRetry() {
-    clearTimeout(store.samplingRetryTimer);
-    store.samplingRetryTimer = null;
-    store.samplingRetryDelay = INITIAL_SETTINGS_RETRY_MS;
-}
-
-function persistSamplingEdit(session, key, name, edit, stagedVersion) {
-    if (!key) {
-        store.samplingSaveState[name] = 'identifying';
-        return edit;
-    }
-    const local = localSamplingRecord(key, name, edit);
-    const savedLocally = local && local.version >= edit.version;
-    if (savedLocally) {
-        delete store.samplingSaveState[name];
-        if (stagedVersion) clearPendingSampling(session.pendingKey, name, stagedVersion);
-    } else {
-        store.samplingSaveState[name] = 'saving';
-    }
-
-    // Either store can contain a newer action from another tab. A retry keeps
-    // the original action's version, even if storage permissions have changed.
-    void overflowSamplingRecord(key, name, savedLocally ? null : edit).then(overflow => {
-        if (activeSamplingSession() !== session || key !== samplingWriteKey(session) || store.samplingReservations[name]
-                || store.samplingEdits[name]?.version !== edit.version) return;
-        const saved = latestRecord(overflow, local, localSamplingRecord(key, name));
-        if (!saved || saved.version < edit.version) {
-            store.samplingSaveState[name] = 'unsaved';
-            emit();
-            return;
-        }
-        if (stagedVersion && !savedLocally) clearPendingSampling(session.pendingKey, name, stagedVersion);
-        delete store.samplingSaveState[name];
-        if (!savedLocally || saved.value !== store.sampling[name]) {
-            applySamplingSettings({ ...store.sampling, [name]: saved.value });
-        }
-    });
-    return savedLocally ? local : edit;
-}
-
-function syncSamplingSettings() {
-    const session = activeSamplingSession();
-    if (!session || store.samplingKey || store.samplingLookup || store.samplingRetryTimer !== null) {
-        return store.samplingLookup;
-    }
-    const names = Object.keys(SAMPLING_FIELDS);
-    // Preview verified preferences while the ID is in flight. Only staged
-    // edits may be promoted when the fresh ID arrives.
-    const stagedReads = names.map(name => {
-        const pendingLocal = localSamplingRecord(session.pendingKey, name);
-        const savedLocal = localSamplingRecord(session.verifiedKey, name);
-        const restore = (pending, saved) => {
-            if (store.samplingKey || store.samplingReservations[name] || activeSamplingSession() !== session) return;
-            const edit = latestRecord(store.samplingEdits[name], pendingLocal, pending);
-            const visible = latestRecord(edit, savedLocal, saved);
-            const editChanged = edit && store.samplingEdits[name] !== edit;
-            if (!visible || (!editChanged && store.sampling[name] === visible.value)) return;
-            if (edit) store.samplingEdits[name] = edit;
-            applySamplingSettings({ ...store.sampling, [name]: visible.value });
-        };
-        restore(null, null);
-        return Promise.all([
-            overflowSamplingRecord(session.pendingKey, name), overflowSamplingRecord(session.verifiedKey, name)
-        ]).then(([pending, saved]) => {
-            restore(pending, saved);
-            return pending;
-        });
-    });
-    const lookup = Promise.resolve()
-        .then(() => api.server?.id ? api.server.id() : api.get('/server/id', null, { raw: true }))
-        .then(async serverId => {
-            const key = samplingKey(serverId, session.userId);
-            if (!key || store.samplingLookup !== lookup || activeSamplingSession() !== session) return;
-            const records = await Promise.all(names.map((name, i) => Promise.all([
-                overflowSamplingRecord(key, name), stagedReads[i]
-            ])));
-            if (store.samplingLookup !== lookup || activeSamplingSession() !== session) return;
-            verifiedServerId(session.pendingKey, serverId);
-            session.verifiedKey = key;
-            store.samplingKey = key;
-            const settings = { ...DEFAULT_SAMPLING };
-            names.forEach((name, i) => {
-                if (store.samplingReservations[name]) {
-                    settings[name] = store.sampling[name];
-                    return;
-                }
-                const [overflow, pendingOverflow] = records[i];
-                const saved = latestRecord(overflow, localSamplingRecord(key, name));
-                const staged = latestRecord(pendingOverflow, localSamplingRecord(session.pendingKey, name));
-                const pending = latestRecord(staged, store.samplingEdits[name]);
-                let record = saved;
-                if (pending && (!saved || pending.version > saved.version)) {
-                    store.samplingEdits[name] = pending;
-                    record = persistSamplingEdit(session, key, name, pending, pending.version);
-                } else {
-                    delete store.samplingSaveState[name];
-                    if (pending) clearPendingSampling(session.pendingKey, name, pending.version);
-                }
-                if (record) settings[name] = record.value;
-            });
-            applySamplingSettings(settings);
-        })
-        .catch(() => { /* Preserve pending edits until the engine can identify itself. */ })
-        .finally(() => {
-            if (store.samplingLookup !== lookup) return;
-            store.samplingLookup = null;
-            if (store.samplingKey || !(needsSettingsRetry() || store.monitoring)) return;
-
-            store.samplingRetryTimer = setTimeout(() => {
-                store.samplingRetryTimer = null;
-                if (needsSettingsRetry()) syncSamplingSettings();
-            }, store.samplingRetryDelay);
-            store.samplingRetryDelay = Math.min(store.samplingRetryDelay * 2, MAX_SETTINGS_RETRY_MS);
-        });
-    store.samplingLookup = lookup;
-    return lookup;
-}
-
-function setSamplingSetting(name, value, session = activeSamplingSession()) {
-    if (!session || session !== activeSamplingSession() || !isSamplingValue(SAMPLING_FIELDS[name], value)) return;
-    const save = edit => {
-        delete store.samplingReservations[name];
-        store.samplingEdits[name] = edit;
-        const key = samplingWriteKey(session);
-        const record = persistSamplingEdit(session, key, name, edit, key && key !== session.pendingKey ? edit.version : null);
-        applySamplingSettings({ ...store.sampling, [name]: record.value });
-    };
-    // If the local clock is missing, retain the action synchronously wherever
-    // there is room while IndexedDB assigns its final order.
-    const action = samplingEdit(value, provisional => {
-        store.samplingEdits[name] = provisional;
-        localSamplingRecord(samplingWriteKey(session), name, provisional);
-    });
-    if (action instanceof Promise) {
-        store.samplingReservations[name] = action;
-        store.samplingSaveState[name] = 'saving';
-        applySamplingSettings({ ...store.sampling, [name]: value });
-        void action.then(edit => {
-            if (activeSamplingSession() !== session) {
-                if (session.verifiedKey) void overflowSamplingRecord(session.verifiedKey, name, edit);
-            } else if (store.samplingReservations[name] === action) {
-                save(edit);
-            }
-        });
-    } else {
-        save(action);
-    }
-    if (!store.samplingKey) syncSamplingSettings();
-}
-
-function retrySamplingSave() {
-    const session = activeSamplingSession();
-    if (!session) return;
-    const settings = { ...store.sampling };
-    for (const [name, state] of Object.entries(store.samplingSaveState)) {
-        if (state === 'unsaved') {
-            const edit = store.samplingEdits[name];
-            const key = samplingWriteKey(session);
-            settings[name] = persistSamplingEdit(session, key, name, edit, key && key !== session.pendingKey ? edit.version : null).value;
-        }
-    }
-    applySamplingSettings(settings);
 }
 
 function invalidateSampleRequests() {
     clearPoll();
     store.fetching = false;
     store.allocationBaseline = null;
-    return ++store.samplingGeneration;
+    return ++store.generation;
 }
 
 function resetSession() {
@@ -367,17 +165,7 @@ function resetSession() {
     store.synced = false;
     store.snapshot = null;
     store.heapHistory = [];
-    store.sampling = DEFAULT_SAMPLING;
-    for (const [name, edit] of Object.entries(store.samplingEdits)) {
-        clearPendingSampling(store.samplingSession?.pendingKey, name, edit.version);
-    }
-    store.samplingKey = null;
-    store.samplingSession = null;
-    store.samplingSaveState = {};
-    store.samplingLookup = null;
-    clearSettingsRetry();
-    store.samplingEdits = {};
-    store.samplingReservations = {};
+    store.heapExpanded = false;
     store.error = null;
     store.notInstalledStatus = null;
     emit();
@@ -400,10 +188,10 @@ async function fetchSnapshot() {
         return;
     }
     store.fetching = true;
-    const generation = store.samplingGeneration;
+    const generation = store.generation;
     try {
         const text = await api.get(EXT + '/threads', null, { raw: true });
-        if (generation !== store.samplingGeneration) return;
+        if (generation !== store.generation) return;
         const snapshot = normalizeSnapshot(api.parseBody(preserveAllocationCounters(text)));
         if (!snapshot) throw new Error('The server returned an empty thread snapshot.');
         addAllocationRates(snapshot, store.allocationBaseline);
@@ -414,9 +202,8 @@ async function fetchSnapshot() {
         store.snapshot = snapshot;
         store.error = null;
         store.notInstalledStatus = null;
-        if (!store.samplingKey) syncSamplingSettings();
     } catch (e) {
-        if (generation === store.samplingGeneration) {
+        if (generation === store.generation) {
             store.error = e.message;
             if (notInstalled(e)) {
                 store.notInstalledStatus = e.status;
@@ -424,7 +211,7 @@ async function fetchSnapshot() {
             }
         }
     } finally {
-        if (generation === store.samplingGeneration) {
+        if (generation === store.generation) {
             store.fetching = false;
             if (store.monitoring) armPoll();
             emit();
@@ -451,14 +238,14 @@ async function startMonitoring() {
     try {
         if (store.deactivating) {
             await store.deactivating;
-            if (generation !== store.samplingGeneration) return;
+            if (generation !== store.generation) return;
         }
         let state = await readMonitoringState();
-        if (generation !== store.samplingGeneration) return;
+        if (generation !== store.generation) return;
         if (store.controlStatus === 'stopUnconfirmed' && state.runId === store.runId) {
             // Retire the target of the outstanding Stop before restarting.
             state = await changeRun(state.runId, 'deactivate');
-            if (generation !== store.samplingGeneration) return;
+            if (generation !== store.generation) return;
         }
         store.runId = state.runId;
         if (!state.active) {
@@ -466,13 +253,13 @@ async function startMonitoring() {
             try {
                 state = await changeRun(store.runId, 'activate');
             } catch (failure) {
-                if (generation !== store.samplingGeneration) return;
+                if (generation !== store.generation) return;
                 state = await readMonitoringState();
                 // A request that timed out can still arrive after this read.
                 if (state.runId === store.runId && !state.active) throw failure;
             }
         }
-        if (generation !== store.samplingGeneration) return;
+        if (generation !== store.generation) return;
         if (state.runId !== store.runId) {
             store.runId = null;
             store.controlStatus = state.active ? 'superseded' : 'ended';
@@ -485,14 +272,14 @@ async function startMonitoring() {
         store.notInstalledStatus = null;
         fetchSnapshot();
     } catch (e) {
-        if (generation !== store.samplingGeneration) return;
+        if (generation !== store.generation) return;
         if (notInstalled(e) && !store.runId) {
             store.notInstalledStatus = e.status;
         } else if (store.controlStatus !== 'startUnconfirmed') {
             toast('Failed to activate thread monitoring: ' + e.message, 'error');
         }
     } finally {
-        if (generation === store.samplingGeneration) {
+        if (generation === store.generation) {
             store.starting = false;
             emit();
         }
@@ -522,16 +309,16 @@ function stopMonitoring() {
 async function syncWithServer() {
     if (store.synced) return;
     store.synced = true;
-    const generation = store.samplingGeneration;
+    const generation = store.generation;
     try {
         const state = await readMonitoringState();
-        if (state.active && generation === store.samplingGeneration) {
+        if (state.active && generation === store.generation) {
             store.runId = state.runId;
             store.monitoring = true;
             fetchSnapshot();
         }
     } catch (e) {
-        if (generation === store.samplingGeneration && notInstalled(e)) {
+        if (generation === store.generation && notInstalled(e)) {
             store.notInstalledStatus = e.status;
             emit();
         }
@@ -848,7 +635,12 @@ function HeapTrend({ history, maxBytes, sampleCount, emptyText }) {
     );
 }
 
-function HeapMemory({ snapshot, history, retained, settingsControl }) {
+function toggleHeapChart() {
+    store.heapExpanded = !store.heapExpanded;
+    emit();
+}
+
+function HeapMemory({ snapshot, history, retained, expanded }) {
     const { heapUsedBytes = null, heapCommittedBytes = null, heapMaxBytes = null } = snapshot ?? {};
     const hasHeap = heapUsedBytes !== null || heapCommittedBytes !== null || heapMaxBytes !== null;
     const sampleCount = history.filter(point => point.heapUsedBytes !== null || point.heapCommittedBytes !== null).length;
@@ -856,19 +648,21 @@ function HeapMemory({ snapshot, history, retained, settingsControl }) {
 
     return (
         <section className="thread-viewer-heap" aria-label="JVM heap">
-            <div className="thread-viewer-heap-header">
-                <div className="thread-viewer-heap-summary">
+            <div className="thread-viewer-heap-summary">
+                <button type="button" className="thread-viewer-heap-toggle" aria-expanded={!!expanded}
+                    title={expanded ? 'Hide the heap chart' : 'Show the heap chart'} onClick={toggleHeapChart}>
+                    <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
                     <strong>JVM heap</strong>
-                    {hasHeap && <>
-                        <span>{heapUsedBytes === null ? 'Used unavailable' : `${formatHeapBytes(heapUsedBytes)} used`}
-                            {' / '}{heapMaxBytes === null ? 'max unavailable' : `${formatHeapBytes(heapMaxBytes)} max`}</span>
-                        <span>{heapCommittedBytes === null ? 'Committed unavailable' : `${formatHeapBytes(heapCommittedBytes)} committed`}</span>
-                    </>}
-                    {retained && snapshot && (hasHeap || sampleCount > 0) && <span>Last capture</span>}
-                </div>
-                {settingsControl && <div className="thread-viewer-heap-controls">{settingsControl}</div>}
+                </button>
+                {hasHeap && <>
+                    <span>{heapUsedBytes === null ? 'Used unavailable' : `${formatHeapBytes(heapUsedBytes)} used`}
+                        {' / '}{heapMaxBytes === null ? 'max unavailable' : `${formatHeapBytes(heapMaxBytes)} max`}</span>
+                    <span>{heapCommittedBytes === null ? 'Committed unavailable' : `${formatHeapBytes(heapCommittedBytes)} committed`}</span>
+                </>}
+                {snapshot && !hasHeap && <span>Unavailable</span>}
+                {retained && snapshot && (hasHeap || sampleCount > 0) && <span>Last capture</span>}
             </div>
-            <HeapTrend history={history} maxBytes={heapMaxBytes} sampleCount={sampleCount} emptyText={emptyText} />
+            {expanded && <HeapTrend history={history} maxBytes={heapMaxBytes} sampleCount={sampleCount} emptyText={emptyText} />}
         </section>
     );
 }
@@ -930,57 +724,6 @@ function ThreadRow({ t }) {
 
 /* ---- the dashboard tab ------------------------------------------------------ */
 
-function SamplingField({ name, label, unit, value }) {
-    const { min, max } = SAMPLING_FIELDS[name];
-    const [draft, setDraft] = React.useState(null);
-    const [invalid, setInvalid] = React.useState(false);
-    const errorId = React.useId();
-    const session = activeSamplingSession();
-    const pending = React.useRef(null);
-    const applyDraft = () => {
-        const edit = pending.current;
-        pending.current = null;
-        if (edit) setSamplingSetting(name, edit.value, edit.session);
-    };
-    // The host can unmount a dock tab on pointer-down before the input blurs.
-    React.useEffect(() => applyDraft, [name, session]);
-
-    const commit = input => {
-        if (draft === null) return;
-        if (!input.validity.valid) {
-            setInvalid(true);
-            return;
-        }
-        applyDraft();
-        setDraft(null);
-        setInvalid(false);
-    };
-
-    return (
-        <div className="thread-viewer-sampling-field">
-            <label>
-                <span>{label}</span>
-                <input type="number" min={min} max={max} step="1" required value={draft ?? String(value)}
-                    aria-invalid={invalid} aria-describedby={invalid ? errorId : undefined}
-                    onChange={event => {
-                        const input = event.currentTarget;
-                        pending.current = input.validity.valid ? { value: input.valueAsNumber, session } : null;
-                        setDraft(input.value);
-                        if (input.validity.valid) setInvalid(false);
-                    }}
-                    onBlur={event => commit(event.currentTarget)}
-                    onKeyDown={event => {
-                        if (event.key === 'Enter') commit(event.currentTarget);
-                    }} />
-                <span>{unit}</span>
-            </label>
-            {invalid && <span id={errorId} role="status" className="thread-viewer-sampling-error">
-                Enter a whole number from {min} to {max}.
-            </span>}
-        </div>
-    );
-}
-
 function ThreadViewerTab() {
     ensureStyle();
 
@@ -989,29 +732,16 @@ function ThreadViewerTab() {
     React.useEffect(() => {
         store.listeners.add(force);
         store.mountedViews++;
-        syncSamplingSettings();
         syncWithServer();
         return () => {
             store.listeners.delete(force);
             store.mountedViews--;
-            if (!needsSettingsRetry()) clearSettingsRetry();
         };
     }, []);
 
-    const { monitoring, starting, snapshot, error, notInstalledStatus, filters, sort, sampling, heapHistory } = store;
-    const visibleHeapHistory = React.useMemo(() => heapHistoryWithin(heapHistory, sampling.historyMinutes),
-        [heapHistory, sampling.historyMinutes]);
-    const saveStates = Object.values(store.samplingSaveState);
-    const controlGeneration = store.samplingGeneration;
+    const { monitoring, starting, snapshot, error, notInstalledStatus, filters, sort, heapHistory } = store;
+    const controlGeneration = store.generation;
     const unresolvedRun = !!store.runId && !monitoring && !starting && !store.deactivating;
-    const awaitingEngine = !store.samplingSession?.verifiedKey &&
-        (Object.keys(store.samplingEdits).length > 0 || Object.keys(store.samplingReservations).length > 0);
-    const settingsControl = (
-        <div key={samplingUserId()} className="thread-viewer-sampling">
-            <SamplingField name="intervalSeconds" label="Sample every" unit="s" value={sampling.intervalSeconds} />
-            <SamplingField name="historyMinutes" label="Chart window" unit="min" value={sampling.historyMinutes} />
-        </div>
-    );
 
     const setFilter = (key, value) => {
         store.filters = { ...store.filters, [key]: value };
@@ -1130,21 +860,17 @@ function ThreadViewerTab() {
                 <button type="button" className="btn btn-sm" onClick={clearFilters}>Clear Filters</button>
             </div>
             <div className="thread-viewer-diagnostics">
-                {awaitingEngine && <span role="status">Keep this tab open and stay signed in until the engine is identified. Signing out will discard these sampling changes.</span>}
-                {saveStates.includes('unsaved') ? <span role="status">Browser storage could not save your sampling preferences.{' '}
-                    <button type="button" className="btn" onClick={retrySamplingSave}>Retry save</button></span>
-                    : saveStates.includes('saving') && <span role="status">Saving sampling preferences…</span>}
                 {snapshot && snapshot.deadlockDetected && (
                     <span role="alert" className="text-err font-bold">DEADLOCK DETECTED</span>
                 )}
                 <span role="status" className={'thread-viewer-status ' + ((error && monitoring) || unresolvedRun ? 'text-err' : 'text-text-faint')}>{status}</span>
                 {unresolvedRun &&
                     <button type="button" className="btn btn-sm" onClick={() => {
-                        if (store.samplingGeneration === controlGeneration) stopMonitoring();
+                        if (store.generation === controlGeneration) stopMonitoring();
                     }}>{store.controlStatus === 'startUnconfirmed' ? 'Stop this run' : 'Retry stop'}</button>}
             </div>
 
-            <HeapMemory snapshot={snapshot} history={visibleHeapHistory} settingsControl={settingsControl}
+            <HeapMemory snapshot={snapshot} history={heapHistory} expanded={store.heapExpanded}
                 retained={!monitoring || !store.allocationBaseline || !!error} />
 
             {/* scrollable thread table */}
@@ -1194,18 +920,13 @@ function ThreadViewerTab() {
 }
 
 export function register(platform) {
-    let userId = samplingUserId();
-    if (userId) activeSamplingSession();
+    let userId = signedInUserId();
     platform.store?.subscribe?.('user', () => {
-        const nextUserId = samplingUserId();
+        const nextUserId = signedInUserId();
         if (nextUserId !== userId) {
             userId = nextUserId;
             resetSession();
-            if (userId) activeSamplingSession();
-            if (userId && store.mountedViews) {
-                syncSamplingSettings();
-                syncWithServer();
-            }
+            if (userId && store.mountedViews) syncWithServer();
         }
     });
     platform.registerDashboardTab({

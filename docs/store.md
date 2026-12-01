@@ -16,6 +16,8 @@ dashboard status table). Both talk to the same engine-side servlet.
 
 - Live thread table with state, CPU time, blocked/waited counts, and full
   stack traces.
+- **JVM heap** used, committed, and max, with a 5-minute heap chart.
+- Sortable per-thread **allocation rate** (MB/s) between captures.
 - **Channel-aware correlation** using OIE's thread naming conventions — see
   which channel and connector a thread belongs to.
 - Category classification (Channel Processing, Database Pool, HTTP/Servlet,

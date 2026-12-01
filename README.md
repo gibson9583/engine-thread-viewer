@@ -152,12 +152,13 @@ write; replacing an existing file requires confirmation and an atomic filesystem
 
 **JVM heap** shows used, committed, and maximum Java heap memory for the engine. The history
 shows changes across recent captures, including drops after garbage collection.
-In Web Admin, **Sample every** sets the delay after each capture finishes (1–60 seconds,
-default 5). **Chart window** sets how much recent heap history to show (1–30 minutes,
-default 5). Edit a value and press Enter or leave the field to apply it. Web Admin remembers
-these controls in the same browser for each signed-in account and engine. Switching dashboard
-tabs also applies a valid edit. If browser storage is unavailable, the current tab keeps the
-change and offers **Retry save**.
+While monitoring, both administrators start the next capture 5 seconds after the previous capture
+finishes. **Refresh Now** adds a capture between scheduled captures. The heap history keeps the
+last 5 minutes, up to 60 samples. These values are fixed. Each capture briefly pauses the engine's
+JVM, and the pause is longer when the heap holds more objects.
+In Web Admin, the **JVM heap** row is collapsed by default and shows the current values. Click it
+to show or hide the heap chart. The chart stays open when you switch dashboard tabs. It closes
+again when the page reloads.
 **Allocation rate (MB/s)** shows how quickly each thread allocated objects between two successful
 captures, using 1,000,000 bytes per MB. Sort by this column to find allocation-heavy threads.
 Allocated objects can outlive the allocating thread and be shared across workers, so use the heap
