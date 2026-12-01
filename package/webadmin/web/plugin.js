@@ -318,25 +318,20 @@ var TV_CSS = `/*! tailwindcss v4.3.2 | MIT License | https://tailwindcss.com */
   gap: 4px 12px;
   padding: 4px 8px;
 }
-.thread-viewer-heap-summary strong {
+.thread-viewer-heap-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   color: var(--text);
 }
-.thread-viewer-heap-toggle {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
+.thread-viewer-heap .thread-viewer-heap-toggle {
+  min-block-size: 24px;
+  min-inline-size: 76px;
+  justify-content: center;
 }
-.thread-viewer-heap-toggle:focus-visible {
+.thread-viewer-heap .thread-viewer-heap-toggle:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
-  border-radius: 2px;
 }
 .thread-viewer-heap-history {
   margin: 0;
@@ -1328,22 +1323,22 @@ function toggleHeapChart() {
   emit();
 }
 function HeapMemory({ snapshot, history, retained, expanded }) {
+  const chartId = React.useId();
   const { heapUsedBytes = null, heapCommittedBytes = null, heapMaxBytes = null } = snapshot ?? {};
   const hasHeap = heapUsedBytes !== null || heapCommittedBytes !== null || heapMaxBytes !== null;
   const sampleCount = history.filter((point) => point.heapUsedBytes !== null || point.heapCommittedBytes !== null).length;
   const emptyText = snapshot && !hasHeap ? "Heap data unavailable." : "Waiting for a timed heap sample.";
-  return /* @__PURE__ */ React.createElement("section", { className: "thread-viewer-heap", "aria-label": "JVM heap" }, /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-heap-summary" }, /* @__PURE__ */ React.createElement(
+  return /* @__PURE__ */ React.createElement("section", { className: "thread-viewer-heap", "aria-label": "JVM heap" }, /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-heap-summary" }, /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-heap-heading" }, /* @__PURE__ */ React.createElement("strong", null, "JVM heap"), /* @__PURE__ */ React.createElement(
     "button",
     {
       type: "button",
-      className: "thread-viewer-heap-toggle",
+      className: "btn btn-sm thread-viewer-heap-toggle",
       "aria-expanded": !!expanded,
-      title: expanded ? "Hide the heap chart" : "Show the heap chart",
+      "aria-controls": chartId,
       onClick: toggleHeapChart
     },
-    /* @__PURE__ */ React.createElement("span", { "aria-hidden": "true" }, expanded ? "\u25BE" : "\u25B8"),
-    /* @__PURE__ */ React.createElement("strong", null, "JVM heap")
-  ), hasHeap && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", null, heapUsedBytes === null ? "Used unavailable" : `${formatHeapBytes(heapUsedBytes)} used`, " / ", heapMaxBytes === null ? "max unavailable" : `${formatHeapBytes(heapMaxBytes)} max`), /* @__PURE__ */ React.createElement("span", null, heapCommittedBytes === null ? "Committed unavailable" : `${formatHeapBytes(heapCommittedBytes)} committed`)), snapshot && !hasHeap && /* @__PURE__ */ React.createElement("span", null, "Unavailable"), retained && snapshot && (hasHeap || sampleCount > 0) && /* @__PURE__ */ React.createElement("span", null, "Last capture")), expanded && /* @__PURE__ */ React.createElement(HeapTrend, { history, maxBytes: heapMaxBytes, sampleCount, emptyText }));
+    expanded ? "Hide chart" : "Show chart"
+  )), hasHeap && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", null, heapUsedBytes === null ? "Used unavailable" : `${formatHeapBytes(heapUsedBytes)} used`, " / ", heapMaxBytes === null ? "max unavailable" : `${formatHeapBytes(heapMaxBytes)} max`), /* @__PURE__ */ React.createElement("span", null, heapCommittedBytes === null ? "Committed unavailable" : `${formatHeapBytes(heapCommittedBytes)} committed`)), snapshot && !hasHeap && /* @__PURE__ */ React.createElement("span", null, "Unavailable"), retained && snapshot && (hasHeap || sampleCount > 0) && /* @__PURE__ */ React.createElement("span", null, "Last capture")), /* @__PURE__ */ React.createElement("div", { id: chartId, hidden: !expanded }, expanded && /* @__PURE__ */ React.createElement(HeapTrend, { history, maxBytes: heapMaxBytes, sampleCount, emptyText })));
 }
 function displayedAllocationRate(thread) {
   return isMonitoring() && store.snapshot !== store.allocationBaseline ? null : thread.allocatedMBPerSecond;

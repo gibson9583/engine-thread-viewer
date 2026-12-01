@@ -980,12 +980,14 @@ test('the heap section starts collapsed with current values and expands to show 
     const heapNode = () => collect(f.ThreadViewerTab(), n => n.type === f.HeapMemory)[0];
     const render = () => f.HeapMemory(heapNode().props);
     const toggle = heap => collect(heap, n => n.type === 'button')[0];
+    const chartPanel = heap => collect(heap, n => n.props.id === toggle(heap).props['aria-controls'])[0];
     const chartOf = heap => collect(heap, n => n.type === f.HeapTrend);
 
     const collapsed = render();
     assert.equal(collapsed.props['aria-label'], 'JVM heap');
     assert.equal(toggle(collapsed).props['aria-expanded'], false);
-    assert.match(textContent(toggle(collapsed)), /JVM heap/);
+    assert.equal(textContent(toggle(collapsed)), 'Show chart');
+    assert.equal(chartPanel(collapsed).props.hidden, true);
     const summary = textContent(collapsed);
     assert.match(summary, /384 MiB used.*512 MiB committed.*Last capture/);
     assert.ok(summary.includes(`${new Intl.NumberFormat().format(1024)} MiB max`));
@@ -994,11 +996,17 @@ test('the heap section starts collapsed with current values and expands to show 
     toggle(collapsed).props.onClick();
     const expanded = render();
     assert.equal(toggle(expanded).props['aria-expanded'], true);
+    assert.equal(textContent(toggle(expanded)), 'Hide chart');
+    assert.equal(chartPanel(expanded).props.hidden, false);
     assert.match(textContent(expanded), /384 MiB used/);
     const chart = f.HeapTrend(chartOf(expanded)[0].props);
     assert.match(collect(chart, n => n.type === 'canvas')[0].props['aria-label'], /2 samples over 7 s/);
     assert.equal(heapNode().props.expanded, true, 'The chart stays open when the tab re-mounts');
 
+    toggle(expanded).props.onClick();
+    assert.equal(chartOf(render()).length, 0);
+
+    toggle(render()).props.onClick();
     f.resetSession();
     assert.equal(heapNode().props.expanded, false);
 

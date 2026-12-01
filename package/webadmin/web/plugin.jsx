@@ -657,6 +657,7 @@ function toggleHeapChart() {
 }
 
 function HeapMemory({ snapshot, history, retained, expanded }) {
+    const chartId = React.useId();
     const { heapUsedBytes = null, heapCommittedBytes = null, heapMaxBytes = null } = snapshot ?? {};
     const hasHeap = heapUsedBytes !== null || heapCommittedBytes !== null || heapMaxBytes !== null;
     const sampleCount = history.filter(point => point.heapUsedBytes !== null || point.heapCommittedBytes !== null).length;
@@ -665,11 +666,13 @@ function HeapMemory({ snapshot, history, retained, expanded }) {
     return (
         <section className="thread-viewer-heap" aria-label="JVM heap">
             <div className="thread-viewer-heap-summary">
-                <button type="button" className="thread-viewer-heap-toggle" aria-expanded={!!expanded}
-                    title={expanded ? 'Hide the heap chart' : 'Show the heap chart'} onClick={toggleHeapChart}>
-                    <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
+                <div className="thread-viewer-heap-heading">
                     <strong>JVM heap</strong>
-                </button>
+                    <button type="button" className="btn btn-sm thread-viewer-heap-toggle"
+                        aria-expanded={!!expanded} aria-controls={chartId} onClick={toggleHeapChart}>
+                        {expanded ? 'Hide chart' : 'Show chart'}
+                    </button>
+                </div>
                 {hasHeap && <>
                     <span>{heapUsedBytes === null ? 'Used unavailable' : `${formatHeapBytes(heapUsedBytes)} used`}
                         {' / '}{heapMaxBytes === null ? 'max unavailable' : `${formatHeapBytes(heapMaxBytes)} max`}</span>
@@ -678,7 +681,9 @@ function HeapMemory({ snapshot, history, retained, expanded }) {
                 {snapshot && !hasHeap && <span>Unavailable</span>}
                 {retained && snapshot && (hasHeap || sampleCount > 0) && <span>Last capture</span>}
             </div>
-            {expanded && <HeapTrend history={history} maxBytes={heapMaxBytes} sampleCount={sampleCount} emptyText={emptyText} />}
+            <div id={chartId} hidden={!expanded}>
+                {expanded && <HeapTrend history={history} maxBytes={heapMaxBytes} sampleCount={sampleCount} emptyText={emptyText} />}
+            </div>
         </section>
     );
 }

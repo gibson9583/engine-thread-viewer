@@ -123,25 +123,20 @@
   gap: 4px 12px;
   padding: 4px 8px;
 }
-.thread-viewer-heap-summary strong {
+.thread-viewer-heap-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   color: var(--text);
 }
-.thread-viewer-heap-toggle {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
+.thread-viewer-heap .thread-viewer-heap-toggle {
+  min-block-size: 24px;
+  min-inline-size: 76px;
+  justify-content: center;
 }
-.thread-viewer-heap-toggle:focus-visible {
+.thread-viewer-heap .thread-viewer-heap-toggle:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
-  border-radius: 2px;
 }
 .thread-viewer-heap-history {
   margin: 0;
