@@ -661,6 +661,116 @@ for (const [input, transition, firstCommand, expectedActive] of orderingCases) {
     });
 }
 
+for (const input of ['pointer', 'space']) {
+    test(`held Cancel with ${input} remains valid across dispatch for the same Start`, async () => {
+        const f = fixture();
+        const button = monitoringButton(f);
+        const writes = [];
+        let deliverLookup;
+        let deliverActivation;
+        f.api.get = path => path === monitoringPath
+            ? new Promise(resolve => { deliverLookup = resolve; })
+            : Promise.resolve(wireSample(1000, MB));
+        f.api.post = path => {
+            writes.push(path);
+            return path.endsWith('/activate')
+                ? new Promise(resolve => { deliverActivation = resolve; })
+                : Promise.resolve(confirmControl(path));
+        };
+        const start = button().onClick({ detail: 0 });
+        const press = (props, event) => input === 'pointer'
+            ? props.onPointerDown({ ...event, button: 0 })
+            : props.onKeyDown(keyEvent(' ', event));
+        const release = (props, event) => input === 'pointer'
+            ? props.onClick({ ...event, detail: 1 })
+            : props.onKeyUp(keyEvent(' ', event));
+        const cancelEvent = { currentTarget: {}, pointerId: 1 };
+        press(button('Cancel Start'), cancelEvent);
+        deliverLookup(inactiveRun);
+        await new Promise(setImmediate);
+        assert.deepEqual(writes, [monitoringPath + '/next/activate']);
+        release(button('Cancel Start'), cancelEvent);
+        assert.match(textContent(f.ThreadViewerTab()), /Start canceled here\. The engine may still start this run\./);
+
+        const stopEvent = { currentTarget: {}, pointerId: 1 };
+        press(button('Stop this run'), stopEvent);
+        deliverActivation({ ...inactiveRun, active: true });
+        await start;
+        assert.match(textContent(f.ThreadViewerTab()), /Start canceled here\. This run is active on the engine\./);
+        assert.equal(f.timers.size, 0);
+        assert.deepEqual(writes, [monitoringPath + '/next/activate']);
+
+        await release(button('Stop this run'), stopEvent);
+        assert.deepEqual(writes, [monitoringPath + '/next/activate', monitoringPath + '/next/deactivate']);
+    });
+}
+
+test('a late activation reply clears only its own canceled recovery for a retired run', async () => {
+    const f = fixture();
+    const button = monitoringButton(f);
+    const replies = [];
+    const writes = [];
+    f.api.get = withInactiveRun(async () => wireSample(1000, MB));
+    f.api.post = path => {
+        writes.push(path);
+        return new Promise(resolve => replies.push(resolve));
+    };
+    const start = button().onClick({ detail: 0 });
+    await new Promise(setImmediate);
+    button('Cancel Start').onClick({ detail: 0 });
+    const retryStart = button().onClick({ detail: 0 });
+    await new Promise(setImmediate);
+    button('Cancel Start').onClick({ detail: 0 });
+
+    const replacement = { runId: 'replacement', active: true };
+    replies[0](replacement);
+    await start;
+    assert.match(textContent(f.ThreadViewerTab()), /The engine may still start this run/);
+    assert.equal(f.store.control.runId, inactiveRun.runId);
+    replies[1](replacement);
+    await retryStart;
+    assert.equal(f.store.control.phase, 'idle');
+    assert.match(textContent(f.ThreadViewerTab()), /newer monitoring run/);
+    assert.deepEqual(writes, [monitoringPath + '/next/activate', monitoringPath + '/next/activate']);
+    assert.equal(f.timers.size, 0);
+});
+
+test('Cancel during a retry lookup restores the original Start confirmation', async () => {
+    for (const retired of [false, true]) {
+        const f = fixture();
+        const button = monitoringButton(f);
+        const writes = [];
+        let reads = 0;
+        let deliverRetryLookup;
+        let deliverActivation;
+        f.api.get = () => ++reads === 1
+            ? Promise.resolve(inactiveRun)
+            : new Promise(resolve => { deliverRetryLookup = resolve; });
+        f.api.post = path => {
+            writes.push(path);
+            return new Promise(resolve => { deliverActivation = resolve; });
+        };
+        const original = button().onClick({ detail: 0 });
+        await new Promise(setImmediate);
+        button('Cancel Start').onClick({ detail: 0 });
+        const retry = button().onClick({ detail: 0 });
+        const reply = { runId: retired ? 'replacement' : inactiveRun.runId, active: true };
+        deliverActivation(reply);
+        await original;
+        assert.equal(f.store.control.phase, 'starting');
+
+        button('Cancel Start').onClick({ detail: 0 });
+        deliverRetryLookup(reply);
+        await retry;
+        assert.equal(f.store.control.phase, retired ? 'idle' : 'startUnconfirmed');
+        assert.match(textContent(f.ThreadViewerTab()), retired
+            ? /newer monitoring run/
+            : /Start canceled here\. This run is active on the engine\./);
+        assert.deepEqual(writes, [monitoringPath + '/next/activate']);
+        assert.equal(f.timers.size, 0);
+    }
+});
+
 test('Cancel after dispatch keeps its exact run available for an explicit Stop', async () => {
     const f = fixture();
     const button = monitoringButton(f);

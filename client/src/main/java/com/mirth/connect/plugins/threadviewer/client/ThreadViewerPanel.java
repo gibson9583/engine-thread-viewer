@@ -9,6 +9,7 @@ import java.awt.event.ActionEvent;
 import java.awt.event.MouseEvent;
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Files;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -18,13 +19,16 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -71,13 +75,23 @@ import net.miginfocom.swing.MigLayout;
 public class ThreadViewerPanel extends JPanel {
 
     private record MonitoringRun(ThreadViewerServletInterface servlet, String id) {}
-    private enum Phase { IDLE, LOOKING_UP, ACTIVATING, ACTIVE, STOPPING, START_UNCONFIRMED, STOP_UNCONFIRMED }
-    private record Control(Phase phase, MonitoringRun target, Control previous) {}
+    private enum Phase { IDLE, LOOKING_UP, ACTIVATING, ACTIVE, STOPPING, START_CANCELED, START_UNCONFIRMED, STOP_UNCONFIRMED }
+    private enum ActivationDispatch { QUEUED, DISPATCHED, CANCELED }
+    private static final class StartAttempt {
+        final AtomicReference<ActivationDispatch> dispatch = new AtomicReference<>(ActivationDispatch.QUEUED);
+        MonitoringState result; // Accessed only on the EDT.
+    }
+    private record Control(Phase phase, MonitoringRun target, Control previous, StartAttempt attempt) {
+        Control(Phase phase, MonitoringRun target, Control previous) {
+            this(phase, target, previous, null);
+        }
+    }
     private enum ControlAction { START, CANCEL_START, STOP }
 
     private static final Logger logger = LogManager.getLogger(ThreadViewerPanel.class);
 
     private static final int POLL_INTERVAL_SECONDS = 5;
+    private static final int SESSION_STOP_TIMEOUT_SECONDS = 3;
     private static final Color BORDER_COLOR = new Color(180, 180, 180);
     private static final int CPU_COLUMN = 2;
     private static final int ALLOCATION_COLUMN = 3;
@@ -319,7 +333,7 @@ public class ThreadViewerPanel extends JPanel {
                 if (pressed && !isPressed() && isEnabled()) {
                     pressedState = control;
                     pressedAction = action.get();
-                } else if (!pressed && isPressed() && pressedState != control) {
+                } else if (!pressed && isPressed() && !canRelease()) {
                     setArmed(false);
                 }
                 super.setPressed(pressed);
@@ -330,12 +344,17 @@ public class ThreadViewerPanel extends JPanel {
             }
 
             void execute() {
-                if (pressedState != control) return;
+                if (!canRelease()) return;
                 switch (pressedAction) {
                     case START -> activateMonitoring();
-                    case CANCEL_START -> cancelStart(pressedState);
+                    case CANCEL_START -> cancelStart(control);
                     case STOP -> stopOnEngine(pressedState.target());
                 }
+            }
+
+            private boolean canRelease() {
+                return pressedState == control
+                        || pressedAction == ControlAction.CANCEL_START && continuesStart(pressedState, control);
             }
         }
         JButton button = new JButton(label);
@@ -354,10 +373,11 @@ public class ThreadViewerPanel extends JPanel {
             default -> "Start Monitoring";
         });
         toggleBtn.setEnabled(phase != Phase.STOPPING);
-        boolean unconfirmed = phase == Phase.START_UNCONFIRMED || phase == Phase.STOP_UNCONFIRMED;
-        retryStopBtn.setText(phase == Phase.START_UNCONFIRMED ? "Stop this run" : "Retry stop");
-        retryStopBtn.setEnabled(unconfirmed);
-        retryStopBtn.setVisible(unconfirmed);
+        boolean startRecovery = phase == Phase.START_UNCONFIRMED || phase == Phase.START_CANCELED;
+        boolean stopAvailable = startRecovery || phase == Phase.STOP_UNCONFIRMED;
+        retryStopBtn.setText(startRecovery ? "Stop this run" : "Retry stop");
+        retryStopBtn.setEnabled(stopAvailable);
+        retryStopBtn.setVisible(stopAvailable);
         refreshBtn.setEnabled(phase == Phase.ACTIVE);
     }
 
@@ -371,9 +391,9 @@ public class ThreadViewerPanel extends JPanel {
         }
         Control previous = control;
         if (previous.phase() != Phase.IDLE && previous.phase() != Phase.START_UNCONFIRMED
-                && previous.phase() != Phase.STOP_UNCONFIRMED) return;
+                && previous.phase() != Phase.START_CANCELED && previous.phase() != Phase.STOP_UNCONFIRMED) return;
 
-        Control lookup = new Control(Phase.LOOKING_UP, null, previous);
+        Control lookup = new Control(Phase.LOOKING_UP, null, previous, new StartAttempt());
         setControl(lookup);
         memoryHistory.reset();
         setLastMemoryCaptureVisible(false);
@@ -406,7 +426,8 @@ public class ThreadViewerPanel extends JPanel {
             restoreBeforeLookup(previous);
             return;
         }
-        if (previous.phase() == Phase.START_UNCONFIRMED && !previous.target().id().equals(state.getRunId())) {
+        if ((previous.phase() == Phase.START_UNCONFIRMED || previous.phase() == Phase.START_CANCELED)
+                && !previous.target().id().equals(state.getRunId())) {
             finishMonitoring(state.isActive());
             return;
         }
@@ -416,19 +437,21 @@ public class ThreadViewerPanel extends JPanel {
             return;
         }
 
-        Control activation = new Control(Phase.ACTIVATING, target, null);
+        Control activation = new Control(Phase.ACTIVATING, target, previous, lookup.attempt());
         setControl(activation);
         controls.execute(() -> activateRun(activation));
     }
 
     private void activateRun(Control activation) {
-        if (control != activation) return;
+        StartAttempt attempt = activation.attempt();
+        if (control != activation
+                || !attempt.dispatch.compareAndSet(ActivationDispatch.QUEUED, ActivationDispatch.DISPATCHED)) return;
         MonitoringRun target = activation.target();
         MonitoringState state = null;
         try {
             state = requireState(target.servlet().activateRun(target.id()));
         } catch (Exception failure) {
-            if (control != activation) return;
+            if (control != activation && !isCanceledAttempt(control, attempt)) return;
             logger.warn("Engine did not confirm the monitoring start", failure);
             try {
                 state = requireState(target.servlet().getMonitoringState());
@@ -439,6 +462,11 @@ public class ThreadViewerPanel extends JPanel {
 
         MonitoringState result = state;
         SwingUtilities.invokeLater(() -> {
+            attempt.result = result;
+            if (isCanceledAttempt(control, attempt)) {
+                updateCanceledStartStatus(target, result);
+                return;
+            }
             if (control != activation) return;
             if (result != null && result.isActiveRun(target.id())) {
                 startPolling(target);
@@ -454,14 +482,37 @@ public class ThreadViewerPanel extends JPanel {
         if (expected.phase() == Phase.LOOKING_UP) {
             restoreBeforeLookup(expected.previous());
         } else if (expected.phase() == Phase.ACTIVATING) {
-            // The request may already be on the wire. Keep its exact target available for recovery.
-            showUnconfirmed(Phase.START_UNCONFIRMED, expected.target());
+            if (cancelQueuedActivation(expected)) {
+                Control previous = expected.previous();
+                if (previous.target() != null && previous.target().id().equals(expected.target().id())) {
+                    restoreBeforeLookup(previous);
+                } else {
+                    finishMonitoring(false);
+                }
+            } else {
+                showCanceledStart(expected.target(), expected.attempt());
+            }
         }
+    }
+
+    private static boolean continuesStart(Control previous, Control current) {
+        return previous != null && previous.phase() == Phase.LOOKING_UP && current.phase() == Phase.ACTIVATING
+                && previous.attempt() == current.attempt();
+    }
+
+    private static boolean isCanceledAttempt(Control state, StartAttempt attempt) {
+        return state.phase() == Phase.START_CANCELED && state.attempt() == attempt;
+    }
+
+    private static boolean cancelQueuedActivation(Control activation) {
+        return activation.attempt().dispatch.compareAndSet(ActivationDispatch.QUEUED, ActivationDispatch.CANCELED);
     }
 
     private void restoreBeforeLookup(Control previous) {
         if (previous.phase() == Phase.IDLE) {
             finishMonitoring(false);
+        } else if (previous.phase() == Phase.START_CANCELED) {
+            showCanceledStart(previous.target(), previous.attempt());
         } else {
             showUnconfirmed(previous.phase(), previous.target());
         }
@@ -477,11 +528,12 @@ public class ThreadViewerPanel extends JPanel {
     }
 
     private void deactivateMonitoring(Control expected) {
-        if (control != expected) return;
-        if (expected.phase() == Phase.ACTIVE) {
-            stopOnEngine(expected.target());
+        Control current = control;
+        if (current != expected && !continuesStart(expected, current)) return;
+        if (current.phase() == Phase.ACTIVE) {
+            stopOnEngine(current.target());
         } else {
-            cancelStart(expected);
+            cancelStart(current);
         }
     }
 
@@ -503,6 +555,7 @@ public class ThreadViewerPanel extends JPanel {
         stopLocalPolling();
         statusLabel.setText("Stopping monitoring on the engine…");
         controls.execute(() -> {
+            if (control != stopping) return;
             MonitoringState state = null;
             try {
                 state = requireState(target.servlet().deactivateRun(target.id()));
@@ -555,19 +608,66 @@ public class ThreadViewerPanel extends JPanel {
         }
     }
 
+    void stopForSessionEnd() {
+        endSession(false);
+    }
+
     public void reset() {
-        Control expected = control;
+        endSession(true);
+    }
+
+    private void endSession(boolean reset) {
         if (!SwingUtilities.isEventDispatchThread()) {
-            SwingUtilities.invokeLater(() -> reset(expected));
+            try {
+                SwingUtilities.invokeAndWait(() -> endSession(reset));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                logger.warn("Interrupted while closing the Thread Viewer session", e);
+            } catch (InvocationTargetException e) {
+                throw new IllegalStateException("Could not close the Thread Viewer session", e.getCause());
+            }
+            return;
+        }
+
+        Control closing = control;
+        MonitoringRun target = switch (closing.phase()) {
+            case LOOKING_UP -> closing.previous().target();
+            case ACTIVATING -> cancelQueuedActivation(closing) ? closing.previous().target() : closing.target();
+            default -> closing.target();
+        };
+        setControl(new Control(Phase.IDLE, null, null));
+        stopLocalPolling();
+        MonitoringState state = target == null ? null : retireBeforeSessionEnds(target);
+        if (reset) {
+            clearSessionDisplay();
+        } else if (target != null && (state == null || state.getRunId().equals(target.id()))) {
+            statusLabel.setText("The engine did not confirm the monitoring stop.");
         } else {
-            reset(expected);
+            showStopped(state != null && state.isActive());
         }
     }
 
-    private void reset(Control expected) {
-        if (control == expected && expected.phase() == Phase.ACTIVE) stopOnEngine(expected.target());
-        setControl(new Control(Phase.IDLE, null, null));
-        stopLocalPolling();
+    private MonitoringState retireBeforeSessionEnds(MonitoringRun target) {
+        // The host revokes the session after the hook returns. Stop can retire
+        // the ID while the activation request or its reply is still in flight.
+        var stop = new FutureTask<>(() -> requireState(target.servlet().deactivateRun(target.id())));
+        Thread worker = new Thread(stop, "plugin-ThreadViewer-session-stop");
+        worker.setDaemon(true);
+        worker.start();
+        try {
+            return stop.get(SESSION_STOP_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            logger.warn("Interrupted while waiting for the Thread Viewer session stop", e);
+        } catch (ExecutionException | TimeoutException e) {
+            logger.warn("Engine did not confirm the Thread Viewer session stop for run {}", target.id(), e);
+        } finally {
+            stop.cancel(true);
+        }
+        return null;
+    }
+
+    private void clearSessionDisplay() {
         lastSnapshot.set(null);
         memoryHistory.reset();
         heapLabel.setText("JVM heap —");
@@ -611,6 +711,22 @@ public class ThreadViewerPanel extends JPanel {
     }
 
     // ── UI updates ───────────────────────────────────────────
+
+    private void showCanceledStart(MonitoringRun target, StartAttempt attempt) {
+        setControl(new Control(Phase.START_CANCELED, target, null, attempt));
+        setLastMemoryCaptureVisible(true);
+        updateCanceledStartStatus(target, attempt.result);
+    }
+
+    private void updateCanceledStartStatus(MonitoringRun target, MonitoringState result) {
+        if (result != null && !result.getRunId().equals(target.id())) {
+            finishMonitoring(result.isActive());
+        } else {
+            statusLabel.setText(result != null && result.isActive()
+                    ? "Start canceled here. This run is active on the engine."
+                    : "Start canceled here. The engine may still start this run.");
+        }
+    }
 
     private void showUnconfirmed(Phase phase, MonitoringRun target) {
         setControl(new Control(phase, target, null));

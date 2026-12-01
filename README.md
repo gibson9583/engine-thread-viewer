@@ -117,7 +117,8 @@ If another session ends or replaces the run, polling stops and the last capture 
 Click **Start Monitoring** to start or join the current run with a fresh history. The original
 `GET /extensions/threadviewer/threads` keeps the snapshot format used by released clients.
 While the viewer starts, **Cancel Start** cancels the local attempt. If the activation request
-may already have reached the engine, **Stop this run** targets that attempt's run ID.
+was already sent, the engine may still start the shared run. The viewer reports the outcome
+when it can confirm it and offers **Stop this run** for that attempt's run ID.
 **Stop Monitoring** and **Retry stop** target the run shown when the control was pressed.
 If the action or target changes while the control is held, release it and press again.
 After a lost Start reply, the viewer checks the engine and resumes capture if it confirms

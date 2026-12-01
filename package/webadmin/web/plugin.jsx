@@ -251,14 +251,40 @@ function followRun(runId) {
 }
 
 function restoreUnresolvedRun(control) {
-    setControl(control.phase, { runId: control.runId });
+    const { phase, ...details } = control;
+    const reply = control.cancellation?.reply;
+    if (reply && reply.runId !== control.runId) {
+        setControl('idle', { notice: reply.active ? 'superseded' : 'ended' });
+    } else {
+        setControl(phase, details);
+    }
+}
+
+function canceledStartFor(attempt) {
+    const control = store.control;
+    if (control.cancellation?.attemptId === attempt.attemptId) return control;
+    const { unresolved } = control;
+    return unresolved?.cancellation?.attemptId === attempt.attemptId ? unresolved : null;
+}
+
+function confirmCanceledStart(attempt, state) {
+    const control = canceledStartFor(attempt);
+    if (!control || (state.runId === control.runId && !state.active)) return;
+    control.cancellation.reply = state;
+    // A canceled retry lookup can restore the original attempt with this reply.
+    if (store.control !== control) return;
+    if (state.runId !== control.runId) {
+        setControl('idle', { notice: state.active ? 'superseded' : 'ended' });
+    }
+    emit();
 }
 
 async function startMonitoring(from) {
     if (store.control !== from || !canStart(from)) return;
     const unresolved = from.phase !== 'idle' ? from : null;
     invalidateSampleRequests();
-    let attempt = setControl('starting', { unresolved });
+    const attemptId = Symbol();
+    let attempt = setControl('starting', { attemptId, unresolved });
     emit();
     try {
         let state = await readMonitoringState();
@@ -272,15 +298,18 @@ async function startMonitoring(from) {
             followRun(state.runId);
         } else {
             const runId = state.runId;
-            attempt = setControl('starting', { runId });
+            attempt = setControl('starting', { attemptId, runId });
             emit();
             try {
                 state = await changeRun(runId, 'activate');
             } catch {
-                if (store.control !== attempt) return;
+                if (store.control !== attempt && !canceledStartFor(attempt)) return;
                 state = await readMonitoringState();
             }
-            if (store.control !== attempt) return;
+            if (store.control !== attempt) {
+                confirmCanceledStart(attempt, state);
+                return;
+            }
             if (state.runId !== runId) {
                 setControl('idle', { notice: state.active ? 'superseded' : 'ended' });
             } else if (state.active) {
@@ -304,10 +333,15 @@ async function startMonitoring(from) {
     emit();
 }
 
-function cancelStart(attempt) {
-    if (store.control !== attempt || attempt.phase !== 'starting') return;
-    if (attempt.runId) setControl('startUnconfirmed', { runId: attempt.runId });
-    else if (attempt.unresolved) restoreUnresolvedRun(attempt.unresolved);
+function cancelStart(pressed) {
+    const attempt = store.control;
+    if (attempt.phase !== 'starting' || attempt.attemptId !== pressed.attemptId) return;
+    if (attempt.runId) {
+        setControl('startUnconfirmed', {
+            runId: attempt.runId,
+            cancellation: { attemptId: attempt.attemptId, reply: null }
+        });
+    } else if (attempt.unresolved) restoreUnresolvedRun(attempt.unresolved);
     else setControl('idle');
     emit();
 }
@@ -751,7 +785,11 @@ function ThreadRow({ t }) {
 
 function controlButtonProps(control, action, presses) {
     const intent = { control, action };
-    const dispatch = press => press?.control === store.control ? press.action(press.control) : undefined;
+    const dispatch = press => {
+        if (press && (press.action === cancelStart || press.control === store.control)) {
+            return press.action(press.control);
+        }
+    };
     return {
         onPointerDown(e) {
             if (e.button === 0 && e.isPrimary !== false) {
@@ -847,6 +885,10 @@ function ThreadViewerTab() {
         status = 'Starting monitoring…';
     } else if (stopping) {
         status = 'Stopping monitoring on the engine…';
+    } else if (control.cancellation) {
+        status = control.cancellation.reply?.active
+            ? 'Start canceled here. This run is active on the engine.'
+            : 'Start canceled here. The engine may still start this run.';
     } else if (unresolvedRun || notice) {
         status = {
             startUnconfirmed: 'The engine has not confirmed the start. Start again or stop this run.',
