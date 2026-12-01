@@ -437,6 +437,7 @@ test('restart waits for an outstanding Stop and sign-out discards its reply', as
         const f = fixture();
         f.store.control = { phase: 'active', runId: 'old' };
         const calls = [];
+        const reads = [];
         let finishStop;
         f.api.post = path => {
             calls.push(path);
@@ -445,7 +446,10 @@ test('restart waits for an outstanding Stop and sign-out discards its reply', as
             });
             return confirmControl(path);
         };
-        f.api.get = withInactiveRun(async () => wireSample(1000, MB));
+        f.api.get = async path => {
+            reads.push(path);
+            return path === monitoringPath ? inactiveRun : wireSample(1000, MB);
+        };
         const stop = f.stopMonitoring();
         assert.equal(monitoringButton(f)()['aria-disabled'], true);
         await f.startMonitoring();
@@ -453,7 +457,8 @@ test('restart waits for an outstanding Stop and sign-out discards its reply', as
         if (outcome === 'sign-out') f.resetSession();
         finishStop();
         await stop;
-        assert.equal(f.store.control.phase, outcome === 'failure' ? 'stopUnconfirmed' : 'idle');
+        assert.equal(f.store.control.phase, 'idle');
+        assert.deepEqual(reads, outcome === 'failure' ? [monitoringPath] : []);
         if (outcome !== 'sign-out') await f.startMonitoring();
         assert.equal(f.store.control.phase === 'active', outcome !== 'sign-out');
         assert.equal(calls.filter(path => path.endsWith('/activate')).length, outcome === 'sign-out' ? 0 : 1);
@@ -466,6 +471,7 @@ test('an interrupted stop retains the snapshot and offers an idempotent retry', 
     f.api.get = withInactiveRun(async path => wireSample(1000, MB, path.split('/').at(-2)));
     await f.fetchSnapshot();
     const snapshot = f.store.snapshot;
+    f.api.get = async () => { throw new Error('Status unavailable'); };
     let attempts = 0;
     f.api.post = async path => {
         if (++attempts === 1) throw new Error('Connection lost');
@@ -477,7 +483,7 @@ test('an interrupted stop retains the snapshot and offers an idempotent retry', 
     assert.equal((f.store.control.phase === 'active'), false);
     assert.equal(f.store.snapshot, snapshot);
     const tab = f.ThreadViewerTab();
-    assert.match(textContent(tab), /engine has not confirmed the stop/);
+    assert.match(textContent(tab), /The engine has not confirmed the stop\. Retry stop\./);
     const retry = collect(tab, n => n.type === 'button' && n.children.includes('Retry stop'))[0];
     retry.props.onClick({ detail: 0 });
     retry.props.onClick({ detail: 0 });
@@ -485,9 +491,47 @@ test('an interrupted stop retains the snapshot and offers an idempotent retry', 
     assert.equal(attempts, 2);
     assert.match(textContent(f.ThreadViewerTab()), /Monitoring stopped/);
     assert.doesNotMatch(textContent(f.ThreadViewerTab()), /Retry stop/);
+    f.api.get = withInactiveRun(async () => wireSample(1000, MB));
     await f.startMonitoring();
     retry.props.onClick({ detail: 0 });
     assert.equal((f.store.control.phase === 'active'), true);
+});
+
+test('a lost Stop reply checks retirement once and keeps the last capture', async () => {
+    for (const active of [false, true]) {
+        const f = fixture();
+        f.store.control = { phase: 'active', runId: 'old' };
+        f.api.get = async () => wireSample(1000, MB, 'old');
+        await f.fetchSnapshot();
+        const snapshot = f.store.snapshot;
+        const calls = [];
+        let deliverStatus;
+        f.api.post = async path => {
+            calls.push(['POST', path]);
+            throw new Error('Stop reply lost');
+        };
+        f.api.get = path => {
+            calls.push(['GET', path]);
+            return new Promise(resolve => { deliverStatus = resolve; });
+        };
+
+        const stop = f.stopMonitoring();
+        await new Promise(setImmediate);
+        assert.equal(f.store.control.phase, 'stopUnconfirmed');
+        assert.equal(f.store.control.runId, 'old');
+        assert.match(textContent(f.ThreadViewerTab()), /Retry stop/);
+        assert.deepEqual(calls, [['POST', monitoringPath + '/old/deactivate'], ['GET', monitoringPath]]);
+
+        deliverStatus({ runId: 'newer', active });
+        await stop;
+        assert.equal(f.store.control.phase, 'idle');
+        assert.equal(f.store.snapshot, snapshot);
+        assert.equal(f.timers.size, 0);
+        const tab = textContent(f.ThreadViewerTab());
+        assert.match(tab, active ? /newer monitoring run is active/ : /Monitoring stopped/);
+        assert.doesNotMatch(tab, /Retry stop/);
+        assert.deepEqual(calls, [['POST', monitoringPath + '/old/deactivate'], ['GET', monitoringPath]]);
+    }
 });
 
 test('a lost Start reply resumes the acknowledged run or leaves a scoped stop available', async () => {
@@ -523,7 +567,7 @@ test('a lost Start reply resumes the acknowledged run or leaves a scoped stop av
     }
 });
 
-test('retrying a stop after another client starts never retargets the new run', async () => {
+test('retrying a stop while recovery is pending never retargets a new run', async () => {
     const f = fixture();
     f.store.control = { phase: 'active', runId: 'old' };
     const calls = [];
@@ -532,13 +576,45 @@ test('retrying a stop after another client starts never retargets the new run', 
         if (calls.length === 1) throw new Error('Stop acknowledgement lost');
         return { runId: 'newer', active: true };
     };
-    f.stopMonitoring();
+    let deliverStatus;
+    f.api.get = () => new Promise(resolve => { deliverStatus = resolve; });
+    const originalStop = f.stopMonitoring();
     await new Promise(setImmediate);
-    f.stopMonitoring();
-    await new Promise(setImmediate);
+    assert.equal(f.store.control.runId, 'old');
+    await f.stopMonitoring();
     assert.deepEqual(calls, Array(2).fill(monitoringPath + '/old/deactivate'));
     assert.match(textContent(f.ThreadViewerTab()), /newer monitoring run is active/);
     assert.equal(f.store.control.runId, undefined);
+    const confirmedStop = f.store.control;
+    deliverStatus({ runId: 'newer', active: false });
+    await originalStop;
+    assert.equal(f.store.control, confirmedStop);
+});
+
+test('a late Stop status cannot reset a fresh Start or signed-out viewer', async () => {
+    for (const signOut of [false, true]) {
+        const f = fixture();
+        f.register(f.platform);
+        f.store.control = { phase: 'active', runId: 'old' };
+        f.api.post = async () => { throw new Error('Stop reply lost'); };
+        let deliverStatus;
+        f.api.get = () => new Promise(resolve => { deliverStatus = resolve; });
+        const stop = f.stopMonitoring();
+        await new Promise(setImmediate);
+        assert.equal(f.store.control.runId, 'old');
+
+        if (signOut) {
+            f.setUser(null);
+        } else {
+            f.api.get = async path => path === monitoringPath ? { runId: 'next', active: true } : wireSample(1000, MB);
+            await f.startMonitoring();
+            assert.equal(f.store.control.phase, 'active');
+        }
+        const current = f.store.control;
+        deliverStatus({ runId: 'retired', active: true });
+        await stop;
+        assert.equal(f.store.control, current);
+    }
 });
 
 test('a peer ending or replacing a run stops polling and retains its last sample', async () => {
@@ -582,14 +658,21 @@ test('Start waits for a retired run after a lost Stop reply, without implicitly 
     const f = fixture();
     f.store.control = { phase: 'active', runId: 'old' };
     const calls = [];
+    const reads = [];
     let state = { runId: 'old', active: true };
-    f.api.get = async path => path === monitoringPath ? state : wireSample(1000, MB);
+    f.api.get = async path => {
+        reads.push(path);
+        return path === monitoringPath ? state : wireSample(1000, MB);
+    };
     f.api.post = async path => {
         calls.push(path);
         if (calls.length === 1) throw new Error('Stop delivery unknown');
         return confirmControl(path);
     };
     await f.stopMonitoring();
+    assert.deepEqual(reads, [monitoringPath]);
+    assert.equal(f.store.control.phase, 'stopUnconfirmed');
+    assert.equal(f.store.control.runId, 'old');
     await f.startMonitoring();
     assert.deepEqual(calls, [monitoringPath + '/old/deactivate']);
     assert.equal(f.store.control.phase, 'stopUnconfirmed');

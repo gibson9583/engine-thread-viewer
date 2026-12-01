@@ -302,17 +302,22 @@ async function stopMonitoring(from) {
     if (store.control !== from || !['active', 'startUnconfirmed', 'stopUnconfirmed'].includes(from.phase)) return;
     const { runId } = from;
     invalidateSampleRequests();
-    const attempt = setControl('stopping', { runId });
+    let expected = setControl('stopping', { runId });
     emit();
+    let state;
     try {
-        const state = await changeRun(runId, 'deactivate');
-        if (store.control !== attempt) return;
-        if (state.runId === runId) setControl('stopUnconfirmed', { runId });
-        else setControl('idle', { notice: state.active ? 'superseded' : null });
+        state = await changeRun(runId, 'deactivate');
     } catch {
-        if (store.control !== attempt) return;
-        setControl('stopUnconfirmed', { runId });
+        if (store.control !== expected) return;
+        expected = setControl('stopUnconfirmed', { runId });
+        emit();
+        // Keep Retry stop available while checking whether the original run retired.
+        state = await readMonitoringState().catch(() => null);
+        if (!state || state.runId === runId) return;
     }
+    if (store.control !== expected) return;
+    if (state.runId === runId) setControl('stopUnconfirmed', { runId });
+    else setControl('idle', { notice: state.active ? 'superseded' : null });
     emit();
 }
 
@@ -841,7 +846,7 @@ function ThreadViewerTab() {
     } else if (unresolvedRun || notice) {
         status = {
             startUnconfirmed: 'The engine has not confirmed the start. Start again or stop this run.',
-            stopUnconfirmed: 'The engine has not confirmed the stop. Retry stop or wait for this run to end.',
+            stopUnconfirmed: 'The engine has not confirmed the stop. Retry stop.',
             superseded: 'Local polling stopped. A newer monitoring run is active on the engine.',
             ended: 'This monitoring run has ended.'
         }[notice ?? phase];
