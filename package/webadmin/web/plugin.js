@@ -239,6 +239,11 @@ var TV_CSS = `/*! tailwindcss v4.3.2 | MIT License | https://tailwindcss.com */
 .thread-viewer-panel .thread-viewer-toolbar > .sep {
   margin-inline-start: 0;
 }
+.thread-viewer-toolbar .btn[aria-disabled="true"] {
+  opacity: 0.42;
+  cursor: not-allowed;
+  transform: none;
+}
 .thread-viewer-toolbar select {
   width: auto;
   max-width: min(240px, 100%);
@@ -784,11 +789,7 @@ function ensureStyle() {
 }
 var normalizeSnapshot = (raw) => decodeSnapshot(raw, api.asList);
 var store = {
-  monitoring: false,
-  starting: false,
-  deactivating: null,
-  runId: null,
-  controlStatus: null,
+  control: { phase: "idle" },
   snapshot: null,
   // last normalized snapshot — retained after Stop
   allocationBaseline: null,
@@ -866,15 +867,16 @@ function invalidateSampleRequests() {
   clearPoll();
   store.fetching = false;
   store.allocationBaseline = null;
-  return ++store.generation;
+  store.generation++;
+}
+var isMonitoring = () => store.control.phase === "active";
+function setControl(phase, details = {}) {
+  store.control = { phase, ...details };
+  return store.control;
 }
 function resetSession() {
   invalidateSampleRequests();
-  store.deactivating = null;
-  store.runId = null;
-  store.controlStatus = null;
-  store.monitoring = false;
-  store.starting = false;
+  setControl("idle");
   store.synced = false;
   store.snapshot = null;
   store.heapHistory = [];
@@ -885,7 +887,8 @@ function resetSession() {
 }
 async function fetchSnapshot() {
   clearPoll();
-  if (!store.monitoring || !store.runId || store.fetching) return;
+  const control = store.control;
+  if (control.phase !== "active" || store.fetching) return;
   if (!(platform.store && platform.store.getState && platform.store.getState("user"))) {
     armPoll();
     return;
@@ -897,16 +900,14 @@ async function fetchSnapshot() {
   }
   store.fetching = true;
   const generation = store.generation;
-  const runId = store.runId;
+  const runId = control.runId;
   try {
     const text = await api.get(EXT + "/monitoring/" + encodeURIComponent(runId) + "/threads", null, { raw: true });
-    if (generation !== store.generation) return;
+    if (store.control !== control) return;
     const capture = api.parseBody(preserveAllocationCounters(text));
     const state = monitoringState(capture?.state);
     if (state.runId !== runId || !state.active) {
-      store.monitoring = false;
-      store.runId = null;
-      store.controlStatus = state.active ? "superseded" : "ended";
+      setControl("idle", { notice: state.active ? "superseded" : "ended" });
       store.error = null;
       store.notInstalledStatus = null;
       invalidateSampleRequests();
@@ -924,7 +925,7 @@ async function fetchSnapshot() {
     store.error = null;
     store.notInstalledStatus = null;
   } catch (e) {
-    if (generation === store.generation) {
+    if (store.control === control) {
       store.error = e.message;
       if (notInstalled(e)) {
         store.notInstalledStatus = e.status;
@@ -932,9 +933,9 @@ async function fetchSnapshot() {
       }
     }
   } finally {
-    if (generation === store.generation) {
+    if (store.control === control) {
       store.fetching = false;
-      if (store.monitoring) armPoll();
+      armPoll();
       emit();
     }
   }
@@ -947,87 +948,100 @@ function monitoringState(raw) {
 }
 var readMonitoringState = () => api.get(EXT + "/monitoring").then(monitoringState);
 var changeRun = (runId, command) => api.post(EXT + "/monitoring/" + encodeURIComponent(runId) + "/" + command).then(monitoringState);
-async function startMonitoring() {
-  if (store.monitoring || store.starting) return;
-  const generation = invalidateSampleRequests();
-  store.starting = true;
+var canStart = ({ phase }) => ["idle", "startUnconfirmed", "stopUnconfirmed"].includes(phase);
+function followRun(runId) {
+  setControl("active", { runId });
+  store.error = null;
+  store.notInstalledStatus = null;
+  fetchSnapshot();
+}
+function restoreUnresolvedRun(control) {
+  setControl(control.phase, { runId: control.runId });
+}
+async function startMonitoring(from) {
+  if (store.control !== from || !canStart(from)) return;
+  const unresolved = from.phase !== "idle" ? from : null;
+  invalidateSampleRequests();
+  let attempt = setControl("starting", { unresolved });
   emit();
   try {
-    if (store.deactivating) {
-      await store.deactivating;
-      if (generation !== store.generation) return;
-    }
     let state = await readMonitoringState();
-    if (generation !== store.generation) return;
-    if (store.controlStatus === "stopUnconfirmed" && state.runId === store.runId) {
-      state = await changeRun(state.runId, "deactivate");
-      if (generation !== store.generation) return;
-    }
-    store.runId = state.runId;
-    if (!state.active) {
-      store.controlStatus = "startUnconfirmed";
+    if (store.control !== attempt) return;
+    if (from.phase === "stopUnconfirmed" && state.runId === from.runId) {
+      restoreUnresolvedRun(from);
+    } else if (from.phase === "startUnconfirmed" && state.runId !== from.runId) {
+      setControl("idle", { notice: state.active ? "superseded" : "ended" });
+    } else if (state.active) {
+      followRun(state.runId);
+    } else {
+      const runId = state.runId;
+      attempt = setControl("starting", { runId });
+      emit();
       try {
-        state = await changeRun(store.runId, "activate");
-      } catch (failure) {
-        if (generation !== store.generation) return;
+        state = await changeRun(runId, "activate");
+      } catch {
+        if (store.control !== attempt) return;
         state = await readMonitoringState();
-        if (state.runId === store.runId && !state.active) throw failure;
+      }
+      if (store.control !== attempt) return;
+      if (state.runId !== runId) {
+        setControl("idle", { notice: state.active ? "superseded" : "ended" });
+      } else if (state.active) {
+        followRun(runId);
+      } else {
+        setControl("startUnconfirmed", { runId });
       }
     }
-    if (generation !== store.generation) return;
-    if (state.runId !== store.runId) {
-      store.runId = null;
-      store.controlStatus = state.active ? "superseded" : "ended";
-      return;
-    }
-    if (!state.active) throw new Error("The engine did not confirm activation.");
-    store.monitoring = true;
-    store.controlStatus = null;
-    store.error = null;
-    store.notInstalledStatus = null;
-    fetchSnapshot();
   } catch (e) {
-    if (generation !== store.generation) return;
-    if (notInstalled(e) && !store.runId) {
-      store.notInstalledStatus = e.status;
-    } else if (store.controlStatus !== "startUnconfirmed") {
-      toast("Failed to activate thread monitoring: " + e.message, "error");
-    }
-  } finally {
-    if (generation === store.generation) {
-      store.starting = false;
-      emit();
+    if (store.control !== attempt) return;
+    if (attempt.runId) {
+      setControl("startUnconfirmed", { runId: attempt.runId });
+    } else if (unresolved) {
+      restoreUnresolvedRun(unresolved);
+    } else {
+      setControl("idle");
+      if (notInstalled(e)) store.notInstalledStatus = e.status;
+      else toast("Failed to activate thread monitoring: " + e.message, "error");
     }
   }
+  emit();
 }
-function stopMonitoring() {
-  if (!store.runId || store.deactivating || store.starting) return;
-  store.monitoring = false;
+function cancelStart(attempt) {
+  if (store.control !== attempt || attempt.phase !== "starting") return;
+  if (attempt.runId) setControl("startUnconfirmed", { runId: attempt.runId });
+  else if (attempt.unresolved) restoreUnresolvedRun(attempt.unresolved);
+  else setControl("idle");
+  emit();
+}
+async function stopMonitoring(from) {
+  if (store.control !== from || !["active", "startUnconfirmed", "stopUnconfirmed"].includes(from.phase)) return;
+  const { runId } = from;
   invalidateSampleRequests();
-  const finish = (state) => {
-    if (store.deactivating !== stopping) return;
-    store.deactivating = null;
-    if (state) store.runId = null;
-    store.controlStatus = !state ? "stopUnconfirmed" : state.active ? "superseded" : null;
-    emit();
-  };
-  const stopping = changeRun(store.runId, "deactivate").then(finish, () => finish(null));
-  store.deactivating = stopping;
+  const attempt = setControl("stopping", { runId });
+  emit();
+  try {
+    const state = await changeRun(runId, "deactivate");
+    if (store.control !== attempt) return;
+    if (state.runId === runId) setControl("stopUnconfirmed", { runId });
+    else setControl("idle", { notice: state.active ? "superseded" : null });
+  } catch {
+    if (store.control !== attempt) return;
+    setControl("stopUnconfirmed", { runId });
+  }
   emit();
 }
 async function syncWithServer() {
-  if (store.synced) return;
+  if (store.synced || store.control.phase !== "idle") return;
   store.synced = true;
-  const generation = store.generation;
+  const control = store.control;
   try {
     const state = await readMonitoringState();
-    if (state.active && generation === store.generation) {
-      store.runId = state.runId;
-      store.monitoring = true;
-      fetchSnapshot();
+    if (state.active && store.control === control) {
+      followRun(state.runId);
+      emit();
     }
   } catch (e) {
-    if (generation === store.generation && notInstalled(e)) {
+    if (store.control === control && notInstalled(e)) {
       store.notInstalledStatus = e.status;
       emit();
     }
@@ -1097,9 +1111,9 @@ function showDetail(initialThread) {
   const body = h("div", { class: "flex flex-col gap-2 min-w-0" });
   const infoRow = (label, value) => [h("dt", label), h("dd", value)];
   const render = () => {
-    if (previousSnapshot === store.snapshot && previousMonitoring === store.monitoring && previousError === store.error) return;
+    if (previousSnapshot === store.snapshot && previousMonitoring === isMonitoring() && previousError === store.error) return;
     previousSnapshot = store.snapshot;
-    previousMonitoring = store.monitoring;
+    previousMonitoring = isMonitoring();
     previousError = store.error;
     const latest = store.snapshot?.threads.find((t2) => t2.threadId === initialThread.threadId);
     present = !!latest;
@@ -1112,7 +1126,7 @@ function showDetail(initialThread) {
     const status = h(
       "div",
       { class: "text-text-faint", role: "status" },
-      `${store.error && store.monitoring ? "Snapshot unavailable; retained sample: " + store.error : present ? store.monitoring ? "Following this thread" : "Monitoring stopped; retained sample" : "Thread no longer present; showing its last captured sample"}. ` + (capturedAt ? `Captured ${fmtDate(capturedAt)}.` : "")
+      `${store.error && isMonitoring() ? "Snapshot unavailable; retained sample: " + store.error : present ? isMonitoring() ? "Following this thread" : "Monitoring stopped; retained sample" : "Thread no longer present; showing its last captured sample"}. ` + (capturedAt ? `Captured ${fmtDate(capturedAt)}.` : "")
     );
     const info = [
       infoRow("Name", t.name),
@@ -1340,7 +1354,7 @@ function HeapMemory({ snapshot, history, retained, expanded }) {
   ), hasHeap && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", null, heapUsedBytes === null ? "Used unavailable" : `${formatHeapBytes(heapUsedBytes)} used`, " / ", heapMaxBytes === null ? "max unavailable" : `${formatHeapBytes(heapMaxBytes)} max`), /* @__PURE__ */ React.createElement("span", null, heapCommittedBytes === null ? "Committed unavailable" : `${formatHeapBytes(heapCommittedBytes)} committed`)), snapshot && !hasHeap && /* @__PURE__ */ React.createElement("span", null, "Unavailable"), retained && snapshot && (hasHeap || sampleCount > 0) && /* @__PURE__ */ React.createElement("span", null, "Last capture")), expanded && /* @__PURE__ */ React.createElement(HeapTrend, { history, maxBytes: heapMaxBytes, sampleCount, emptyText }));
 }
 function displayedAllocationRate(thread) {
-  return store.monitoring && store.snapshot !== store.allocationBaseline ? null : thread.allocatedMBPerSecond;
+  return isMonitoring() && store.snapshot !== store.allocationBaseline ? null : thread.allocatedMBPerSecond;
 }
 var COLUMNS = [
   { key: "name", label: "Thread Name", get: (t) => t.name, width: 320 },
@@ -1403,6 +1417,46 @@ function ThreadRow({ t }) {
     /* @__PURE__ */ React.createElement("td", { className: "truncate", title: t.connectorName || "" }, t.connectorName || "")
   );
 }
+function controlButtonProps(control, action, presses) {
+  const intent = { control, action };
+  const dispatch = (press) => press?.control === store.control ? press.action(press.control) : void 0;
+  return {
+    onPointerDown(e) {
+      if (e.button === 0 && e.isPrimary !== false) {
+        presses.current.pointer = { intent, element: e.currentTarget, id: e.pointerId };
+      }
+    },
+    onPointerCancel(e) {
+      if (presses.current.pointer?.id === e.pointerId) delete presses.current.pointer;
+    },
+    onKeyDown(e) {
+      if (e.key === " ") {
+        e.preventDefault();
+        if (!e.repeat) presses.current.space = { intent, element: e.currentTarget };
+      } else if (e.key === "Enter" && e.repeat) {
+        e.preventDefault();
+      }
+    },
+    onKeyUp(e) {
+      if (e.key !== " ") return;
+      e.preventDefault();
+      const press = presses.current.space;
+      delete presses.current.space;
+      if (press && press.element === e.currentTarget) return dispatch(press.intent);
+    },
+    onBlur() {
+      delete presses.current.space;
+    },
+    onClick(e) {
+      if (e.detail === 0) return dispatch(intent);
+      const press = presses.current.pointer;
+      const id2 = e.pointerId ?? e.nativeEvent?.pointerId;
+      if (!press || press.element !== e.currentTarget || id2 != null && id2 !== press.id) return;
+      delete presses.current.pointer;
+      return dispatch(press.intent);
+    }
+  };
+}
 function ThreadViewerTab() {
   ensureStyle();
   const [, force] = React.useReducer((x) => x + 1, 0);
@@ -1415,15 +1469,15 @@ function ThreadViewerTab() {
       store.mountedViews--;
     };
   }, []);
-  const { monitoring, starting, runId, snapshot, error, notInstalledStatus, filters, sort, heapHistory } = store;
-  const controlGeneration = store.generation;
-  const unresolvedRun = !!store.runId && !monitoring && !starting && !store.deactivating;
+  const { control, snapshot, error, notInstalledStatus, filters, sort, heapHistory } = store;
+  const { phase, notice } = control;
+  const monitoring = phase === "active";
+  const starting = phase === "starting";
+  const stopping = phase === "stopping";
+  const unresolvedRun = phase === "startUnconfirmed" || phase === "stopUnconfirmed";
   const pressedActions = React.useRef({});
-  const toggleMonitoring = () => {
-    if (controlGeneration !== store.generation || monitoring !== store.monitoring || monitoring && runId !== store.runId) return;
-    if (monitoring) stopMonitoring();
-    else startMonitoring();
-  };
+  const mainAction = monitoring ? stopMonitoring : starting ? cancelStart : startMonitoring;
+  const mainLabel = monitoring ? "Stop Monitoring" : starting ? "Cancel Start" : "Start Monitoring";
   const setFilter = (key, value) => {
     store.filters = { ...store.filters, [key]: value };
     emit();
@@ -1451,15 +1505,15 @@ function ThreadViewerTab() {
   let status;
   if (starting) {
     status = "Starting monitoring\u2026";
-  } else if (store.deactivating) {
+  } else if (stopping) {
     status = "Stopping monitoring on the engine\u2026";
-  } else if (store.controlStatus) {
+  } else if (unresolvedRun || notice) {
     status = {
       startUnconfirmed: "The engine has not confirmed the start. Start again or stop this run.",
-      stopUnconfirmed: "Local polling stopped. The engine has not confirmed the stop.",
+      stopUnconfirmed: "The engine has not confirmed the stop. Retry stop or wait for this run to end.",
       superseded: "Local polling stopped. A newer monitoring run is active on the engine.",
       ended: "This monitoring run has ended."
-    }[store.controlStatus];
+    }[notice ?? phase];
   } else if (monitoring) {
     status = snapshot ? `Threads: ${snapshot.totalThreadCount}  |  Daemon: ${snapshot.daemonThreadCount}  |  Peak: ${snapshot.peakThreadCount}` : "Starting\u2026";
     if (error) status = "Error: " + error;
@@ -1470,7 +1524,7 @@ function ThreadViewerTab() {
   if (notInstalledStatus !== null) {
     emptyText = `Thread Viewer is unavailable on this engine (HTTP ${notInstalledStatus}). Check that matching Thread Viewer components are installed and reconnect.`;
   } else if (!snapshot) {
-    emptyText = monitoring ? error ? `Thread snapshot unavailable: ${error}` : "Waiting for the first thread snapshot\u2026" : "Click Start Monitoring to begin capturing thread snapshots.";
+    emptyText = monitoring ? error ? `Thread snapshot unavailable: ${error}` : "Waiting for the first thread snapshot\u2026" : starting ? "Waiting for the engine\u2026" : "Click Start Monitoring to begin capturing thread snapshots.";
   } else if (!rows.length) {
     emptyText = "No threads match the current filters.";
   }
@@ -1478,43 +1532,11 @@ function ThreadViewerTab() {
     "button",
     {
       type: "button",
-      className: "btn btn-sm " + (monitoring ? "" : "btn-primary"),
-      disabled: starting,
-      onPointerDown: (e) => {
-        if (e.button === 0) pressedActions.current.pointer = toggleMonitoring;
-      },
-      onPointerCancel: () => {
-        delete pressedActions.current.pointer;
-      },
-      onKeyDown: (e) => {
-        if (e.key === " ") {
-          e.preventDefault();
-          if (!e.repeat) pressedActions.current.space = toggleMonitoring;
-        } else if (e.key === "Enter" && e.repeat) {
-          e.preventDefault();
-        }
-      },
-      onKeyUp: (e) => {
-        if (e.key !== " ") return;
-        e.preventDefault();
-        const action = pressedActions.current.space;
-        delete pressedActions.current.space;
-        action?.();
-      },
-      onBlur: () => {
-        delete pressedActions.current.space;
-      },
-      onClick: (e) => {
-        if (e.detail === 0) {
-          toggleMonitoring();
-          return;
-        }
-        const action = pressedActions.current.pointer ?? toggleMonitoring;
-        delete pressedActions.current.pointer;
-        action();
-      }
+      className: "btn btn-sm " + (monitoring || starting ? "" : "btn-primary"),
+      "aria-disabled": stopping || void 0,
+      ...controlButtonProps(control, mainAction, pressedActions)
     },
-    monitoring ? "Stop Monitoring" : "Start Monitoring"
+    mainLabel
   ), /* @__PURE__ */ React.createElement(
     "button",
     {
@@ -1595,9 +1617,7 @@ function ThreadViewerTab() {
     },
     /* @__PURE__ */ React.createElement("option", { value: "" }, "All Associations"),
     associations.map((kind) => /* @__PURE__ */ React.createElement("option", { key: kind, value: kind }, associationLabel(kind)))
-  ), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn btn-sm", onClick: clearFilters }, "Clear Filters")), /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-diagnostics" }, snapshot && snapshot.deadlockDetected && /* @__PURE__ */ React.createElement("span", { role: "alert", className: "text-err font-bold" }, "DEADLOCK DETECTED"), /* @__PURE__ */ React.createElement("span", { role: "status", className: "thread-viewer-status " + (error && monitoring || unresolvedRun ? "text-err" : "text-text-faint") }, status), unresolvedRun && /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn btn-sm", onClick: () => {
-    if (store.generation === controlGeneration) stopMonitoring();
-  } }, store.controlStatus === "startUnconfirmed" ? "Stop this run" : "Retry stop")), /* @__PURE__ */ React.createElement(
+  ), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn btn-sm", onClick: clearFilters }, "Clear Filters")), /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-diagnostics" }, snapshot && snapshot.deadlockDetected && /* @__PURE__ */ React.createElement("span", { role: "alert", className: "text-err font-bold" }, "DEADLOCK DETECTED"), /* @__PURE__ */ React.createElement("span", { role: "status", className: "thread-viewer-status " + (error && monitoring || unresolvedRun ? "text-err" : "text-text-faint") }, status), unresolvedRun && /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn btn-sm", ...controlButtonProps(control, stopMonitoring, pressedActions) }, phase === "startUnconfirmed" ? "Stop this run" : "Retry stop")), /* @__PURE__ */ React.createElement(
     HeapMemory,
     {
       snapshot,

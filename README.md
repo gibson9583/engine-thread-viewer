@@ -116,8 +116,13 @@ Both administrators capture through `GET /extensions/threadviewer/monitoring/{ru
 If another session ends or replaces the run, polling stops and the last capture stays available.
 Click **Start Monitoring** to start or join the current run with a fresh history. The original
 `GET /extensions/threadviewer/threads` keeps the snapshot format used by released clients.
-Stop and Retry stop target the run the viewer started or joined. If a Start reply is lost,
-the viewer checks the engine and resumes capture when it confirms the run.
+While the viewer starts, **Cancel Start** cancels the local attempt. If the activation request
+may already have reached the engine, **Stop this run** targets that attempt's run ID.
+**Stop Monitoring** and **Retry stop** target the run shown when the control was pressed.
+If the action or target changes while the control is held, release it and press again.
+After a lost Start reply, the viewer checks the engine and resumes capture if it confirms
+the same run. If a Stop is unconfirmed, **Retry stop** keeps targeting that run. The viewer
+can restart once the engine confirms the original run has retired.
 Without the Web Support plugin (or when only the Swing client is used) the `webadmin/`
 folder is simply ignored and the Swing tab works as before.
 

@@ -1,0 +1,5 @@
+input	transition	expectedFirstCommand	expectedActive
+pointer	beforeRelease	none	true
+space	beforeRelease	none	true
+pointer	afterRelease	none	true
+space	afterRelease	none	true

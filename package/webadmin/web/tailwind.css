@@ -40,6 +40,11 @@
 .thread-viewer-panel .thread-viewer-toolbar > .sep {
   margin-inline-start: 0;
 }
+.thread-viewer-toolbar .btn[aria-disabled="true"] {
+  opacity: 0.42;
+  cursor: not-allowed;
+  transform: none;
+}
 .thread-viewer-toolbar select {
   width: auto;
   max-width: min(240px, 100%);

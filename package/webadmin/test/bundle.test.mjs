@@ -54,7 +54,10 @@ function fixture(widths = null) {
         state.set('user', user);
         subscriptions.get('user')?.(user);
     };
-    return { ...context.subject, dialogs, toasts, navigator, api: platform.api,
+    const subject = context.subject;
+    return { ...subject, dialogs, toasts, navigator, api: platform.api,
+        startMonitoring: () => subject.startMonitoring(subject.store.control),
+        stopMonitoring: () => subject.stopMonitoring(subject.store.control),
         platform, timers, setUser, localStorage, document };
 }
 
@@ -77,8 +80,9 @@ const detailsButton = f => {
     assert.equal(buttons.length, 1, 'There is one Details action in the toolbar');
     return buttons[0];
 };
+const keyTarget = {};
 const keyEvent = (key, extra = {}) => {
-    const target = {};
+    const target = keyTarget;
     return { key, target, currentTarget: target, defaultPrevented: false,
         preventDefault() { this.defaultPrevented = true; }, ...extra };
 };
@@ -239,7 +243,7 @@ test('detail dialog follows reassignment by thread ID, copies the displayed samp
     const f = fixture();
     let copied;
     f.navigator.clipboard = { writeText: async text => { copied = text; } };
-    f.store.monitoring = true;
+    f.store.control = { phase: 'active', runId: 'next' };
     f.store.snapshot = f.normalizeSnapshot(raw());
     f.showDetail(f.store.snapshot.threads[0]);
     const dialog = f.dialogs[0];
@@ -307,8 +311,7 @@ function wireSample(uptime, allocatedBytes, runId = 'next') {
 
 test('fetches raw engine JSON and keeps a one-byte delta near the Java long limit', async () => {
     const f = fixture();
-    f.store.monitoring = true;
-    f.store.runId = 'next';
+    f.store.control = { phase: 'active', runId: 'next' };
     let samples = 0;
     f.api.get = async (path, params, options) => {
         assert.equal(path, '/extensions/threadviewer/monitoring/next/threads');
@@ -323,8 +326,7 @@ test('fetches raw engine JSON and keeps a one-byte delta near the Java long limi
 
 test('a failed read retains the sample, and rates resume using elapsed time between successful reads', async () => {
     const f = fixture();
-    f.store.monitoring = true;
-    f.store.runId = 'next';
+    f.store.control = { phase: 'active', runId: 'next' };
     f.api.get = async () => wireSample(5000, 10 * MB);
     await f.fetchSnapshot();
     const first = f.store.snapshot;
@@ -348,12 +350,15 @@ const monitoringPath = '/extensions/threadviewer/monitoring';
 const inactiveRun = { runId: 'next', active: false };
 const withInactiveRun = capture => async (path, ...args) =>
     path === monitoringPath ? inactiveRun : capture(path, ...args);
-const confirmControl = async path => path.endsWith('/activate') ? { ...inactiveRun, active: true } : inactiveRun;
+const confirmControl = async path => {
+    const id = path.split('/').at(-2);
+    return path.endsWith('/activate') ? { runId: id, active: true }
+        : { runId: id === 'next' ? 'later' : 'next', active: false };
+};
 
 test('stopped rates remain visible and earlier requests cannot mutate a new or reset session', async () => {
     const f = fixture();
-    f.store.monitoring = true;
-    f.store.runId = 'old';
+    f.store.control = { phase: 'active', runId: 'old' };
     f.api.post = confirmControl;
     f.api.get = async () => wireSample(1000, 10 * MB, 'old');
     await f.fetchSnapshot();
@@ -363,7 +368,7 @@ test('stopped rates remain visible and earlier requests cannot mutate a new or r
     let finishOld;
     f.api.get = () => new Promise(resolve => { finishOld = resolve; });
     const oldCapture = f.fetchSnapshot();
-    f.stopMonitoring();
+    await f.stopMonitoring();
     assert.equal(f.store.snapshot.threads[0].allocatedMBPerSecond, 5);
     assert.equal(f.store.heapHistory.length, 2);
 
@@ -395,13 +400,12 @@ test('stopped rates remain visible and earlier requests cannot mutate a new or r
 test('an interrupted restart retains the chart until the first successful replacement capture', async () => {
     const f = fixture();
     f.api.post = confirmControl;
-    f.store.monitoring = true;
-    f.store.runId = 'old';
+    f.store.control = { phase: 'active', runId: 'old' };
     f.api.get = async () => wireSample(1000, 10 * MB, 'old');
     await f.fetchSnapshot();
     f.api.get = async () => wireSample(2000, 20 * MB, 'old');
     await f.fetchSnapshot();
-    f.stopMonitoring();
+    await f.stopMonitoring();
     const history = f.store.heapHistory;
     const snapshot = f.store.snapshot;
     assert.equal(history.length, 2);
@@ -414,9 +418,10 @@ test('an interrupted restart retains the chart until the first successful replac
     let deliver;
     f.api.get = () => new Promise(resolve => { deliver = resolve; });
     const retry = f.fetchSnapshot();
-    f.stopMonitoring();
+    const stop = f.stopMonitoring();
     deliver(wireSample(3000, 30 * MB));
     await retry;
+    await stop;
     assert.equal(f.store.heapHistory, history);
     assert.equal(f.store.snapshot, snapshot);
 
@@ -427,11 +432,10 @@ test('an interrupted restart retains the chart until the first successful replac
     assert.equal(f.store.snapshot.threads[0].allocatedMBPerSecond, null);
 });
 
-test('restart waits for an outstanding stop and drops a queued start after sign-out', async () => {
+test('restart waits for an outstanding Stop and sign-out discards its reply', async () => {
     for (const outcome of ['success', 'failure', 'sign-out']) {
         const f = fixture();
-        f.store.monitoring = true;
-        f.store.runId = 'old';
+        f.store.control = { phase: 'active', runId: 'old' };
         const calls = [];
         let finishStop;
         f.api.post = path => {
@@ -442,22 +446,23 @@ test('restart waits for an outstanding stop and drops a queued start after sign-
             return confirmControl(path);
         };
         f.api.get = withInactiveRun(async () => wireSample(1000, MB));
-        f.stopMonitoring();
-        const restart = f.startMonitoring();
+        const stop = f.stopMonitoring();
+        assert.equal(monitoringButton(f)()['aria-disabled'], true);
         await f.startMonitoring();
         assert.deepEqual(calls, [monitoringPath + '/old/deactivate']);
         if (outcome === 'sign-out') f.resetSession();
         finishStop();
-        await restart;
-        assert.equal(f.store.monitoring, outcome !== 'sign-out');
+        await stop;
+        assert.equal(f.store.control.phase, outcome === 'failure' ? 'stopUnconfirmed' : 'idle');
+        if (outcome !== 'sign-out') await f.startMonitoring();
+        assert.equal(f.store.control.phase === 'active', outcome !== 'sign-out');
         assert.equal(calls.filter(path => path.endsWith('/activate')).length, outcome === 'sign-out' ? 0 : 1);
     }
 });
 
 test('an interrupted stop retains the snapshot and offers an idempotent retry', async () => {
     const f = fixture();
-    f.store.monitoring = true;
-    f.store.runId = 'old';
+    f.store.control = { phase: 'active', runId: 'old' };
     f.api.get = withInactiveRun(async path => wireSample(1000, MB, path.split('/').at(-2)));
     await f.fetchSnapshot();
     const snapshot = f.store.snapshot;
@@ -468,21 +473,21 @@ test('an interrupted stop retains the snapshot and offers an idempotent retry', 
     };
     f.stopMonitoring();
     assert.match(textContent(f.ThreadViewerTab()), /Stopping monitoring on the engine/);
-    await f.store.deactivating;
-    assert.equal(f.store.monitoring, false);
+    await new Promise(setImmediate);
+    assert.equal((f.store.control.phase === 'active'), false);
     assert.equal(f.store.snapshot, snapshot);
     const tab = f.ThreadViewerTab();
     assert.match(textContent(tab), /engine has not confirmed the stop/);
     const retry = collect(tab, n => n.type === 'button' && n.children.includes('Retry stop'))[0];
-    retry.props.onClick();
-    retry.props.onClick();
-    await f.store.deactivating;
+    retry.props.onClick({ detail: 0 });
+    retry.props.onClick({ detail: 0 });
+    await new Promise(setImmediate);
     assert.equal(attempts, 2);
     assert.match(textContent(f.ThreadViewerTab()), /Monitoring stopped/);
     assert.doesNotMatch(textContent(f.ThreadViewerTab()), /Retry stop/);
     await f.startMonitoring();
-    retry.props.onClick();
-    assert.equal(f.store.monitoring, true);
+    retry.props.onClick({ detail: 0 });
+    assert.equal((f.store.control.phase === 'active'), true);
 });
 
 test('a lost Start reply resumes the acknowledged run or leaves a scoped stop available', async () => {
@@ -502,26 +507,25 @@ test('a lost Start reply resumes the acknowledged run or leaves a scoped stop av
             return { runId: 'later', active: false };
         };
         await f.startMonitoring();
-        assert.equal(f.store.monitoring, recovery === 'active');
+        assert.equal((f.store.control.phase === 'active'), recovery === 'active');
         if (recovery !== 'active') {
             if (recovery === 'offline') await f.startMonitoring();
             assert.deepEqual(f.toasts, []);
             const tab = f.ThreadViewerTab();
             assert.match(textContent(tab), /has not confirmed the start/);
-            collect(tab, n => n.type === 'button' && n.children.includes('Stop this run'))[0].props.onClick();
+            collect(tab, n => n.type === 'button' && n.children.includes('Stop this run'))[0].props.onClick({ detail: 0 });
         } else {
             f.stopMonitoring();
         }
-        await f.store.deactivating;
+        await new Promise(setImmediate);
         assert.deepEqual(calls, [monitoringPath + '/next/activate', monitoringPath + '/next/deactivate']);
-        assert.equal(f.store.runId, null);
+        assert.equal(f.store.control.runId, undefined);
     }
 });
 
 test('retrying a stop after another client starts never retargets the new run', async () => {
     const f = fixture();
-    f.store.runId = 'old';
-    f.store.monitoring = true;
+    f.store.control = { phase: 'active', runId: 'old' };
     const calls = [];
     f.api.post = async path => {
         calls.push(path);
@@ -529,19 +533,18 @@ test('retrying a stop after another client starts never retargets the new run', 
         return { runId: 'newer', active: true };
     };
     f.stopMonitoring();
-    await f.store.deactivating;
+    await new Promise(setImmediate);
     f.stopMonitoring();
-    await f.store.deactivating;
+    await new Promise(setImmediate);
     assert.deepEqual(calls, Array(2).fill(monitoringPath + '/old/deactivate'));
     assert.match(textContent(f.ThreadViewerTab()), /newer monitoring run is active/);
-    assert.equal(f.store.runId, null);
+    assert.equal(f.store.control.runId, undefined);
 });
 
 test('a peer ending or replacing a run stops polling and retains its last sample', async () => {
     for (const active of [false, true]) {
         const f = fixture();
-        f.store.monitoring = true;
-        f.store.runId = 'original';
+        f.store.control = { phase: 'active', runId: 'original' };
         f.api.get = async () => wireSample(1000, MB, 'original');
         await f.fetchSnapshot();
         f.api.get = async () => wireSample(2000, 3 * MB, 'original');
@@ -556,8 +559,8 @@ test('a peer ending or replacing a run stops polling and retains its last sample
             return wireCapture({runId: 'replacement', active});
         };
         await f.fetchSnapshot();
-        assert.equal(f.store.monitoring, false);
-        assert.equal(f.store.runId, null);
+        assert.equal((f.store.control.phase === 'active'), false);
+        assert.equal(f.store.control.runId, undefined);
         assert.equal(f.timers.size, 0);
         assert.equal(f.store.snapshot, old);
         assert.equal(f.store.heapHistory, history);
@@ -568,39 +571,124 @@ test('a peer ending or replacing a run stops polling and retains its last sample
         await f.startMonitoring();
         await new Promise(setImmediate);
         staleStop.props.onClick({ detail: 0 });
-        assert.equal(f.store.monitoring, true);
+        assert.equal((f.store.control.phase === 'active'), true);
         assert.equal(f.store.heapHistory.length, 1);
         assert.equal(f.store.snapshot.threads[0].allocatedMBPerSecond, null);
         assert.deepEqual(posts, active ? [] : [monitoringPath + '/replacement/activate']);
     }
 });
 
-test('a restart retires an outstanding stop before it can affect the next run', async () => {
+test('Start waits for a retired run after a lost Stop reply, without implicitly stopping it', async () => {
     const f = fixture();
-    f.store.runId = 'old';
-    f.store.monitoring = true;
+    f.store.control = { phase: 'active', runId: 'old' };
     const calls = [];
-    f.api.get = async path => path === monitoringPath ? { runId: 'old', active: true } : wireSample(1000, MB);
+    let state = { runId: 'old', active: true };
+    f.api.get = async path => path === monitoringPath ? state : wireSample(1000, MB);
     f.api.post = async path => {
         calls.push(path);
         if (calls.length === 1) throw new Error('Stop delivery unknown');
         return confirmControl(path);
     };
-    f.stopMonitoring();
+    await f.stopMonitoring();
     await f.startMonitoring();
-    assert.deepEqual(calls, [monitoringPath + '/old/deactivate', monitoringPath + '/old/deactivate',
-        monitoringPath + '/next/activate']);
-    assert.equal(f.store.runId, 'next');
-    assert.equal(f.store.monitoring, true);
+    assert.deepEqual(calls, [monitoringPath + '/old/deactivate']);
+    assert.equal(f.store.control.phase, 'stopUnconfirmed');
+    assert.equal(f.store.control.runId, 'old');
+
+    state = inactiveRun;
+    await f.startMonitoring();
+    assert.deepEqual(calls, [monitoringPath + '/old/deactivate', monitoringPath + '/next/activate']);
+    assert.equal(f.store.control.runId, 'next');
+    assert.equal((f.store.control.phase === 'active'), true);
 });
 
 function monitoringButton(f) {
     // One mounted tab keeps the same ref while React updates the button's handlers.
     let ref;
     f.platform.React.useRef = current => ref ??= { current };
-    return () => collect(f.ThreadViewerTab(), n => n.type === 'button'
-        && n.children.includes(f.store.monitoring ? 'Stop Monitoring' : 'Start Monitoring'))[0].props;
+    return (label = { active: 'Stop Monitoring', starting: 'Cancel Start' }[f.store.control.phase] ?? 'Start Monitoring') =>
+        collect(f.ThreadViewerTab(), n => n.type === 'button' && n.children.includes(label))[0].props;
 }
+
+const orderingCases = readFileSync(new URL('../../../test-fixtures/monitoring-ordering.tsv', import.meta.url), 'utf8')
+    .trim().split('\n').slice(1).map(row => row.split('\t'));
+
+for (const [input, transition, firstCommand, expectedActive] of orderingCases) {
+    test(`Cancel Start with ${input}: peer join ${transition}`, async () => {
+        const f = fixture();
+        const button = monitoringButton(f);
+        const peer = { runId: 'peer', active: true };
+        let state = peer;
+        let deliver;
+        f.api.get = path => {
+            if (path !== monitoringPath) return Promise.resolve(wireCapture(state, memorySample(1000, MB)));
+            if (!deliver) return new Promise(resolve => { deliver = resolve; });
+            return Promise.resolve(state);
+        };
+        const writes = [];
+        f.api.post = async path => {
+            writes.push(path);
+            state = inactiveRun;
+            return state;
+        };
+
+        const start = button().onClick({ detail: 0 });
+        const cancel = button('Cancel Start');
+        const element = {};
+        const pointerEvent = { currentTarget: element, pointerId: 1 };
+        if (input === 'pointer') cancel.onPointerDown({ ...pointerEvent, button: 0 });
+        else cancel.onKeyDown(keyEvent(' ', { currentTarget: element }));
+        if (transition === 'beforeRelease') {
+            deliver(state);
+            await start;
+            assert.equal(f.store.control.phase, 'active');
+        }
+
+        if (input === 'pointer') button().onClick({ ...pointerEvent, detail: 1 });
+        else button().onKeyUp(keyEvent(' ', { currentTarget: element }));
+        if (transition === 'afterRelease') {
+            deliver(state);
+            await start;
+            assert.equal(f.store.control.phase, 'idle');
+            await button('Start Monitoring').onClick({ detail: 0 });
+        }
+
+        assert.equal(writes[0] ?? 'none', firstCommand);
+        assert.equal(state.active, expectedActive === 'true');
+        assert.equal(f.store.control.runId, peer.runId);
+        await button('Stop Monitoring').onClick({ detail: 0 });
+        assert.deepEqual(writes, [monitoringPath + '/peer/deactivate']);
+    });
+}
+
+test('Cancel after dispatch keeps its exact run available for an explicit Stop', async () => {
+    const f = fixture();
+    const button = monitoringButton(f);
+    const posts = [];
+    let deliver;
+    f.api.get = withInactiveRun(async () => wireSample(1000, MB));
+    f.api.post = path => {
+        posts.push(path);
+        if (path.endsWith('/activate')) return new Promise(resolve => { deliver = resolve; });
+        return confirmControl(path);
+    };
+    const start = button().onClick({ detail: 0 });
+    await new Promise(setImmediate);
+    button('Cancel Start').onClick({ detail: 0 });
+    deliver({ ...inactiveRun, active: true });
+    await start;
+    assert.equal(f.store.control.phase, 'startUnconfirmed');
+    assert.equal(f.store.control.runId, inactiveRun.runId);
+    assert.deepEqual(posts, [monitoringPath + '/next/activate']);
+
+    const retry = button('Stop this run');
+    retry.onPointerDown({ button: 0, pointerId: 1 });
+    retry.onPointerCancel({ pointerId: 1 });
+    retry.onClick({ detail: 1, pointerId: 1 });
+    assert.deepEqual(posts, [monitoringPath + '/next/activate']);
+    await retry.onClick({ detail: 0 });
+    assert.deepEqual(posts, [monitoringPath + '/next/activate', monitoringPath + '/next/deactivate']);
+});
 
 test('a held monitoring button cannot reverse its action on peer stop or initial join', async () => {
     for (const wasMonitoring of [true, false]) {
@@ -620,12 +708,11 @@ test('a held monitoring button cannot reverse its action on peer stop or initial
                 posts.push(path);
                 return { runId: 'peer', active: path.endsWith('/activate') };
             };
-            f.store.monitoring = wasMonitoring;
-            f.store.runId = wasMonitoring ? 'old' : null;
+            if (wasMonitoring) f.store.control = { phase: 'active', runId: 'old' };
             down(button());
             if (wasMonitoring) await f.fetchSnapshot();
             else await f.syncWithServer();
-            assert.equal(f.store.monitoring, !wasMonitoring);
+            assert.equal((f.store.control.phase === 'active'), !wasMonitoring);
             const updated = button();
             if (!pointer) updated.onKeyDown(keyEvent(' ', { repeat: true }));
             release(updated);
@@ -657,15 +744,15 @@ test('Enter and click-only activation do not consume a held Space press', async 
         button().onKeyDown(press);
         assert.equal(press.defaultPrevented, true);
         await f.syncWithServer();
-        assert.equal(f.store.monitoring, true);
+        assert.equal((f.store.control.phase === 'active'), true);
         if (input === 'Enter') {
             const enter = keyEvent('Enter');
             button().onKeyDown(enter);
             assert.equal(enter.defaultPrevented, false, 'A fresh Enter retains its native click');
         }
         button().onClick({ detail: 0 });
-        await f.store.deactivating;
-        assert.equal(f.store.monitoring, false);
+        await new Promise(setImmediate);
+        assert.equal((f.store.control.phase === 'active'), false);
         assert.deepEqual(posts, [monitoringPath + '/peer/deactivate']);
 
         const release = keyEvent(' ');
@@ -691,7 +778,7 @@ test('a Space press cancelled by blur stays cancelled after refocus and key repe
     original.onKeyDown(keyEvent(' '));
     original.onBlur();
     await f.syncWithServer();
-    assert.equal(f.store.monitoring, true);
+    assert.equal((f.store.control.phase === 'active'), true);
 
     const updated = button();
     const repeat = keyEvent(' ', { repeat: true });
@@ -711,15 +798,14 @@ test('a Space press cancelled by blur stays cancelled after refocus and key repe
     assert.deepEqual(posts, [], 'A fresh Space press waits for release');
     updated.onKeyUp(keyEvent(' '));
     updated.onKeyUp(keyEvent(' '));
-    await f.store.deactivating;
+    await new Promise(setImmediate);
     assert.deepEqual(posts, [monitoringPath + '/peer/deactivate']);
 });
 
-test('a fresh Start press remains valid while the previous Stop acknowledgement arrives', async () => {
+test('a press during Stop cannot start monitoring after the acknowledgement arrives', async () => {
     const f = fixture();
     const button = monitoringButton(f);
-    f.store.monitoring = true;
-    f.store.runId = 'old';
+    f.store.control = { phase: 'active', runId: 'old' };
     let finishStop;
     const posts = [];
     f.api.post = path => {
@@ -728,14 +814,18 @@ test('a fresh Start press remains valid while the previous Stop acknowledgement 
         return confirmControl(path);
     };
     f.api.get = withInactiveRun(async () => wireSample(1000, MB));
-    button().onClick({ detail: 0 }); // assistive or programmatic click without a preceding press
+    const stop = button().onClick({ detail: 0 }); // assistive or programmatic click without a preceding press
     assert.deepEqual(posts, [monitoringPath + '/old/deactivate']);
+    assert.equal(button()['aria-disabled'], true);
     let prevented = false;
     button().onKeyDown(keyEvent('Enter', { repeat: true, preventDefault: () => { prevented = true; } }));
     assert.equal(prevented, true, 'Holding Enter cannot activate the next command');
     button().onKeyDown(keyEvent(' '));
     finishStop(inactiveRun);
-    await f.store.deactivating;
+    await stop;
+    button().onKeyUp(keyEvent(' '));
+    assert.deepEqual(posts, [monitoringPath + '/old/deactivate']);
+    button().onKeyDown(keyEvent(' '));
     button().onKeyUp(keyEvent(' '));
     await new Promise(setImmediate);
     assert.deepEqual(posts, [monitoringPath + '/old/deactivate', monitoringPath + '/next/activate']);
@@ -800,7 +890,7 @@ test('allocation sort keeps unavailable values last in both directions', () => {
 
 test('deadlock and capture errors stay outside the scrolling toolbar', () => {
     const f = fixture();
-    f.store.monitoring = true;
+    f.store.control = { phase: 'active', runId: 'next' };
     f.store.snapshot = f.normalizeSnapshot({ ...memorySample(1000, 0), deadlockDetected: true });
     f.store.error = 'Capture failed';
     const tab = f.ThreadViewerTab();
@@ -831,8 +921,7 @@ test('the accessible heap chart describes both series across the visible window'
 test('captures every five seconds and waits for a slow capture before scheduling the next', async () => {
     const f = fixture();
     assert.equal(collect(f.ThreadViewerTab(), n => n.type === 'input' && n.props.type === 'number').length, 0);
-    f.store.monitoring = true;
-    f.store.runId = 'next';
+    f.store.control = { phase: 'active', runId: 'next' };
     f.api.get = async () => wireSample(5000, 20 * MB);
     await f.fetchSnapshot();
     assert.deepEqual([...f.timers.values()].map(timer => timer.delay), [5000]);
@@ -853,8 +942,7 @@ test('captures every five seconds and waits for a slow capture before scheduling
 test('a different signed-in user starts with a cleared viewer and a fresh engine check', async () => {
     const f = fixture();
     f.register(f.platform);
-    f.store.monitoring = true;
-    f.store.runId = 'old';
+    f.store.control = { phase: 'active', runId: 'old' };
     f.store.heapExpanded = true;
     f.api.get = async () => wireSample(1000, MB, 'old');
     await f.fetchSnapshot();
@@ -867,8 +955,8 @@ test('a different signed-in user starts with a cleared viewer and a fresh engine
     };
     f.setUser({ id: 2 });
     assert.equal(f.store.snapshot, null);
-    assert.equal(f.store.runId, null);
-    assert.equal(f.store.monitoring, false);
+    assert.equal(f.store.control.runId, undefined);
+    assert.equal((f.store.control.phase === 'active'), false);
     assert.equal(f.store.heapExpanded, false);
     await new Promise(setImmediate);
     assert.deepEqual(reads, [monitoringPath]);

@@ -45,7 +45,6 @@ public class ThreadViewerClientPlugin extends DashboardTabPlugin {
     @Override
     public void reset() {
         if (panel != null) {
-            panel.deactivateMonitoring();
             panel.reset();
         }
     }
