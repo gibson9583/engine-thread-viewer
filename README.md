@@ -14,6 +14,8 @@ Works in both administrators: the classic Swing Administrator and the
 ## Features
 
 - Live thread table with state, lifetime thread CPU time, blocked/waited counts, and stack traces
+- JVM heap used, committed, and max with recent usage history
+- Sortable per-thread heap allocation rate over the last sampling interval
 - Channel correlation using captured OIE thread contexts and deployed channel/connector metadata
 - Separate current execution, persistent channel ownership, and channel-management associations
 - Match explanations, connector metadata IDs, and saved/deployed channel name differences
@@ -109,7 +111,19 @@ status table with the same features as the Swing panel:
 - Thread data is retained after Stop for browsing and export
 
 The monitoring session survives tab switches and dashboard selection changes, and the tab
-resyncs with the engine's monitoring state on load (`GET /extensions/threadviewer/active`).
+resyncs with the engine's monitoring state on load (`GET /extensions/threadviewer/monitoring`).
+Both administrators capture through `GET /extensions/threadviewer/monitoring/{runId}/threads`.
+If another session ends or replaces the run, polling stops and the last capture stays available.
+Click **Start Monitoring** to start or join the current run with a fresh history. The original
+`GET /extensions/threadviewer/threads` keeps the snapshot format used by released clients.
+**Start Monitoring** stays disabled while the viewer waits for the engine. It changes to
+**Stop Monitoring** once the engine confirms the run is active.
+**Stop Monitoring** and **Retry stop** target the run shown when the control was pressed.
+If the action or target changes while the control is held, release it and press again.
+After a lost Start reply, the viewer checks the engine and resumes capture if it confirms
+the same run. If Start is still unconfirmed, **Stop this run** targets the original attempt.
+If a Stop is unconfirmed, **Retry stop** keeps targeting that run. The viewer can restart once
+the engine confirms the original run has retired.
 Without the Web Support plugin (or when only the Swing client is used) the `webadmin/`
 folder is simply ignored and the Swing tab works as before.
 
@@ -143,6 +157,24 @@ Both viewers preserve details by thread ID, show an absent selected thread, and 
 association explanation with the displayed details. Full dump export keeps the existing jstack-style
 thread blocks. Swing exports use UTF-8 and publish a completed temporary file only after a successful
 write; replacing an existing file requires confirmation and an atomic filesystem move.
+
+## Interpreting memory
+
+**JVM heap** shows used, committed, and maximum Java heap memory for the engine. The history
+shows changes across recent captures, including drops after garbage collection.
+Both administrators schedule the next automatic capture 5 seconds after the previous one
+finishes. **Refresh Now** requests a capture and restarts that delay when it finishes.
+The heap history keeps the last 5 minutes, up to 60 samples. Each capture briefly pauses the engine's
+JVM, and the pause is longer when the heap holds more objects.
+In Web Admin, the **JVM heap** row is collapsed by default and shows the current values. Click it
+to show or hide the heap chart. The chart stays open when you switch dashboard tabs. It closes
+again when the page reloads.
+**Allocation rate (MB/s)** shows how quickly each thread allocated objects between two successful
+captures, using 1,000,000 bytes per MB. Sort by this column to find allocation-heavy threads.
+Allocated objects can outlive the allocating thread and be shared across workers, so use the heap
+trend to investigate retention.
+The allocation column needs two compatible samples and is unavailable on JVMs where allocation
+measurement is unsupported or disabled.
 
 ## Thread Dump Export
 

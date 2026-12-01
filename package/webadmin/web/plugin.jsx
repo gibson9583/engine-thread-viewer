@@ -6,10 +6,9 @@
  * dashboard tab and talks to the engine plugin's REST servlet
  * (ThreadViewerServletInterface, @Path("/extensions/threadviewer")):
  *
- *   POST /activate    — enable CPU time + contention tracking, returns boolean
- *   POST /deactivate  — disable monitoring
- *   GET  /threads     — ThreadSnapshot (all JVM threads)
- *   GET  /active      — whether monitoring is currently active, returns boolean
+ *   GET  /monitoring  — active flag and the ID to use for the next control
+ *   POST /monitoring/{runId}/activate or /deactivate — change that run
+ *   GET  /monitoring/{runId}/threads — current state and the requested run's snapshot
  *
  * ThreadSnapshot fields: timestamp, totalThreadCount, daemonThreadCount,
  * peakThreadCount, deadlockDetected, threads (List<ThreadInfo>),
@@ -32,15 +31,16 @@
  * The monitoring session (active flag, poll loop, last snapshot, filters)
  * lives at MODULE scope, not in component state: a dashboard tab re-mounts
  * whenever the dashboard selection changes, and monitoring must survive that.
- * On first mount the tab also resyncs with GET /active, so a monitoring
+ * On first mount the tab also resyncs with GET /monitoring, so a monitoring
  * session left running (or started in another browser tab) is picked up.
  */
 
 import { platform } from '@oie/web-shell';
 import { TV_CSS } from './tv-css.generated.js';
-import { asBool, decodeSnapshot, channelOptions,
+import { asBool, decodeSnapshot, preserveAllocationCounters, channelOptions,
     categoryOptions, associationLabel, filterThreads, formatTimeMs, formatTimeNanos,
-    attributionLines, detailText } from './thread-model.js';
+    attributionLines, detailText, addAllocationRates, appendHeapSample, formatHeapBytes,
+    formatAllocationRate } from './thread-model.js';
 
 const React = platform.React;
 const api = platform.api;
@@ -65,9 +65,14 @@ const normalizeSnapshot = raw => decodeSnapshot(raw, api.asList);
 /* ---- monitoring session (module scope — survives tab re-mounts) ---------- */
 
 const store = {
-    monitoring: false,
-    starting: false,
+    control: { phase: 'idle' },
     snapshot: null,        // last normalized snapshot — retained after Stop
+    allocationBaseline: null,
+    heapHistory: [],
+    heapHistoryGeneration: null,
+    heapExpanded: false,
+    mountedViews: 0,
+    generation: 0,
     error: null,           // last fetch error message
     notInstalledStatus: null,
     // Filters, sort and selection survive re-mounts too (the tab re-mounts on every
@@ -134,9 +139,41 @@ function armPoll() {
     store.timer = setTimeout(fetchSnapshot, POLL_MS);
 }
 
+function signedInUserId() {
+    const id = platform.store?.getState?.('user')?.id;
+    return id != null && id !== '' ? String(id) : null;
+}
+
+function invalidateSampleRequests() {
+    clearPoll();
+    store.fetching = false;
+    store.allocationBaseline = null;
+    store.generation++;
+}
+
+const isMonitoring = () => store.control.phase === 'active';
+
+function setControl(phase, details = {}) {
+    store.control = { phase, ...details };
+    return store.control;
+}
+
+function resetSession() {
+    invalidateSampleRequests();
+    setControl('idle');
+    store.synced = false;
+    store.snapshot = null;
+    store.heapHistory = [];
+    store.heapExpanded = false;
+    store.error = null;
+    store.notInstalledStatus = null;
+    emit();
+}
+
 async function fetchSnapshot() {
     clearPoll();
-    if (!store.monitoring || store.fetching) return;
+    const control = store.control;
+    if (control.phase !== 'active' || store.fetching) return;
     // Only touch the engine while a session exists and the dashboard is on
     // screen. The monitoring flag survives (so returning to the dashboard
     // resumes seamlessly), but a poll without this gate would keep firing
@@ -151,65 +188,153 @@ async function fetchSnapshot() {
         return;
     }
     store.fetching = true;
+    const generation = store.generation;
+    const runId = control.runId;
     try {
-        const snapshot = normalizeSnapshot(await api.get(EXT + '/threads'));
-        if (snapshot) store.snapshot = snapshot;
+        const text = await api.get(EXT + '/monitoring/' + encodeURIComponent(runId) + '/threads', null, { raw: true });
+        if (store.control !== control) return;
+        const capture = api.parseBody(preserveAllocationCounters(text));
+        const state = monitoringState(capture?.state);
+        if (state.runId !== runId || !state.active) {
+            setControl('idle', { notice: state.active ? 'superseded' : 'ended' });
+            store.error = null;
+            store.notInstalledStatus = null;
+            invalidateSampleRequests();
+            emit();
+            return;
+        }
+        const snapshot = normalizeSnapshot(capture.snapshot);
+        if (!snapshot) throw new Error('The server returned an empty thread snapshot.');
+        addAllocationRates(snapshot, store.allocationBaseline);
+        const history = store.heapHistoryGeneration === generation ? store.heapHistory : [];
+        store.heapHistory = appendHeapSample(history, snapshot);
+        store.heapHistoryGeneration = generation;
+        store.allocationBaseline = snapshot;
+        store.snapshot = snapshot;
         store.error = null;
         store.notInstalledStatus = null;
     } catch (e) {
-        store.error = e.message;
-        if (notInstalled(e)) store.notInstalledStatus = e.status;
-    } finally {
-        store.fetching = false;
-        if (store.monitoring) armPoll();
-        emit();
-    }
-}
-
-async function startMonitoring() {
-    if (store.monitoring || store.starting) return;
-    store.starting = true;
-    emit();
-    try {
-        await api.post(EXT + '/activate');
-        store.monitoring = true;
-        store.error = null;
-        store.notInstalledStatus = null;
-        fetchSnapshot();
-    } catch (e) {
-        if (notInstalled(e)) {
-            store.notInstalledStatus = e.status;
-        } else {
-            toast('Failed to activate thread monitoring: ' + e.message, 'error');
+        if (store.control === control) {
+            store.error = e.message;
+            if (notInstalled(e)) {
+                store.notInstalledStatus = e.status;
+                store.allocationBaseline = null;
+            }
         }
     } finally {
-        store.starting = false;
-        emit();
+        if (store.control === control) {
+            store.fetching = false;
+            armPoll();
+            emit();
+        }
     }
 }
 
-function stopMonitoring() {
-    if (!store.monitoring) return;
-    store.monitoring = false;
-    clearPoll();
+function monitoringState(raw) {
+    if (!raw?.runId || typeof raw.runId !== 'string' || ![true, false, 'true', 'false'].includes(raw.active)) {
+        throw new Error('The engine returned an invalid monitoring state.');
+    }
+    return { runId: raw.runId, active: asBool(raw.active) };
+}
+
+const readMonitoringState = () => api.get(EXT + '/monitoring').then(monitoringState);
+const changeRun = (runId, command) =>
+    api.post(EXT + '/monitoring/' + encodeURIComponent(runId) + '/' + command).then(monitoringState);
+
+const canStart = ({ phase }) => ['idle', 'startUnconfirmed', 'stopUnconfirmed'].includes(phase);
+
+function followRun(runId) {
+    setControl('active', { runId });
+    store.error = null;
+    store.notInstalledStatus = null;
+    fetchSnapshot();
+}
+
+async function startMonitoring(from) {
+    if (store.control !== from || !canStart(from)) return;
+    invalidateSampleRequests();
+    const attempt = setControl('starting');
+    let runId;
     emit();
-    // Fire-and-forget, Swing parity (deactivate failure is expected when
-    // disconnecting) — the last snapshot is retained for browsing/export.
-    api.post(EXT + '/deactivate').catch(() => { /* ignore */ });
+    try {
+        let state = await readMonitoringState();
+        if (store.control !== attempt) return;
+        if (from.phase === 'stopUnconfirmed' && state.runId === from.runId) {
+            // A timed-out Stop may still arrive for this ID after the state read.
+            setControl(from.phase, { runId: from.runId });
+        } else if (from.phase === 'startUnconfirmed' && state.runId !== from.runId) {
+            setControl('idle', { notice: state.active ? 'superseded' : 'ended' });
+        } else if (state.active) {
+            followRun(state.runId);
+        } else {
+            runId = state.runId;
+            try {
+                state = await changeRun(runId, 'activate');
+            } catch {
+                if (store.control !== attempt) return;
+                state = await readMonitoringState();
+            }
+            if (store.control !== attempt) return;
+            if (state.runId !== runId) {
+                setControl('idle', { notice: state.active ? 'superseded' : 'ended' });
+            } else if (state.active) {
+                followRun(runId);
+            } else {
+                setControl('startUnconfirmed', { runId });
+            }
+        }
+    } catch (e) {
+        if (store.control !== attempt) return;
+        if (runId) {
+            setControl('startUnconfirmed', { runId });
+        } else if (from.phase !== 'idle') {
+            setControl(from.phase, { runId: from.runId });
+        } else {
+            setControl('idle');
+            if (notInstalled(e)) store.notInstalledStatus = e.status;
+            else toast('Failed to activate thread monitoring: ' + e.message, 'error');
+        }
+    }
+    emit();
+}
+
+async function stopMonitoring(from) {
+    if (store.control !== from || !['active', 'startUnconfirmed', 'stopUnconfirmed'].includes(from.phase)) return;
+    const { runId } = from;
+    invalidateSampleRequests();
+    let expected = setControl('stopping', { runId });
+    emit();
+    let state;
+    try {
+        state = await changeRun(runId, 'deactivate');
+    } catch {
+        if (store.control !== expected) return;
+        expected = setControl('stopUnconfirmed', { runId });
+        emit();
+        // Keep Retry stop available while checking whether the original run retired.
+        state = await readMonitoringState().catch(() => null);
+        if (!state || state.runId === runId) return;
+    }
+    if (store.control !== expected) return;
+    if (state.runId === runId) setControl('stopUnconfirmed', { runId });
+    else setControl('idle', { notice: state.active ? 'superseded' : null });
+    emit();
 }
 
 /* Pick up a monitoring session already active on the engine (left running,
    or started from another browser tab / the Swing client's servlet). */
 async function syncWithServer() {
-    if (store.synced) return;
+    if (store.synced || store.control.phase !== 'idle') return;
     store.synced = true;
+    const control = store.control;
     try {
-        if (asBool(await api.get(EXT + '/active'))) {
-            store.monitoring = true;
-            fetchSnapshot();
+        const state = await readMonitoringState();
+        if (state.active && store.control === control) {
+            followRun(state.runId);
+            emit();
         }
     } catch (e) {
-        if (notInstalled(e)) {
+        if (store.control === control && notInstalled(e)) {
             store.notInstalledStatus = e.status;
             emit();
         }
@@ -229,6 +354,8 @@ function filteredThreads() {
     rows = rows.slice().sort((a, b) => {
         const va = col.get(a);
         const vb = col.get(b);
+        if (va === null) return vb === null ? 0 : 1;
+        if (vb === null) return -1;
         const cmp = col.num
             ? (Number(va) - Number(vb))
             : String(va ?? '').localeCompare(String(vb ?? ''));
@@ -294,10 +421,10 @@ function showDetail(initialThread) {
     const infoRow = (label, value) => [h('dt', label), h('dd', value)];
     const render = () => {
         // Filter/sort/column-width changes do not change a thread's details.
-        if (previousSnapshot === store.snapshot && previousMonitoring === store.monitoring
+        if (previousSnapshot === store.snapshot && previousMonitoring === isMonitoring()
                 && previousError === store.error) return;
         previousSnapshot = store.snapshot;
-        previousMonitoring = store.monitoring;
+        previousMonitoring = isMonitoring();
         previousError = store.error;
         const latest = store.snapshot?.threads.find(t => t.threadId === initialThread.threadId);
         present = !!latest;
@@ -308,8 +435,8 @@ function showDetail(initialThread) {
         const t = thread;
         const color = stateColor(t.state);
         const status = h('div', { class: 'text-text-faint', role: 'status' },
-            `${store.error && store.monitoring ? 'Snapshot unavailable; retained sample: ' + store.error
-                : present ? (store.monitoring ? 'Following this thread' : 'Monitoring stopped; retained sample')
+            `${store.error && isMonitoring() ? 'Snapshot unavailable; retained sample: ' + store.error
+                : present ? (isMonitoring() ? 'Following this thread' : 'Monitoring stopped; retained sample')
                 : 'Thread no longer present; showing its last captured sample'}. `
             + (capturedAt ? `Captured ${fmtDate(capturedAt)}.` : ''));
         const info = [
@@ -409,13 +536,166 @@ function exportThreadDump() {
         buildThreadDump(snapshot), 'text/plain');
 }
 
+/* ---- JVM heap summary and history --------------------------------------- */
+
+function describeHeapSeries(history, field, label) {
+    const values = history.map(sample => sample[field]).filter(value => value != null);
+    if (!values.length) return `${label} values unavailable.`;
+    if (values.length === 1) return `${label} ${formatHeapBytes(values[0])}.`;
+    const low = Math.min(...values);
+    const high = Math.max(...values);
+    if (low === high) return `${label} stayed at ${formatHeapBytes(low)}.`;
+    return `${label} range ${formatHeapBytes(low)} to ${formatHeapBytes(high)}, from ${formatHeapBytes(values[0])} to ${formatHeapBytes(values.at(-1))}.`;
+}
+
+function HeapTrend({ history, maxBytes, sampleCount, emptyText }) {
+    const canvasRef = React.useRef(null);
+    const start = history[0]?.sampleUptimeMillis ?? 0;
+    const elapsed = (history.at(-1)?.sampleUptimeMillis ?? start) - start;
+    const scaleMax = Math.max(maxBytes ?? 0,
+        ...history.flatMap(point => [point.heapUsedBytes ?? 0, point.heapCommittedBytes ?? 0]));
+
+    React.useEffect(() => {
+        const canvas = canvasRef.current;
+        const ctx = canvas?.getContext('2d');
+        if (!ctx) return;
+
+        const draw = () => {
+            const { width, height } = canvas.getBoundingClientRect();
+            if (width <= 0 || height <= 0) return;
+
+            const ratio = window.devicePixelRatio || 1;
+            const pixelWidth = Math.max(1, Math.round(width * ratio));
+            const pixelHeight = Math.max(1, Math.round(height * ratio));
+            if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+            if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+            ctx.setTransform(pixelWidth / width, 0, 0, pixelHeight / height, 0, 0);
+
+            const styles = getComputedStyle(canvas);
+            const padding = 4;
+            const plotWidth = Math.max(0, width - 2 * padding);
+            const plotHeight = Math.max(0, height - 2 * padding);
+            ctx.clearRect(0, 0, width, height);
+            ctx.lineWidth = 1.5;
+            for (const [field, token, dash] of [
+                ['heapCommittedBytes', '--text-dim', [5, 4]],
+                ['heapUsedBytes', '--accent', []]
+            ]) {
+                ctx.strokeStyle = ctx.fillStyle = styles.getPropertyValue(token).trim();
+                ctx.setLineDash(dash);
+                ctx.beginPath();
+                let connected = false;
+                const points = [];
+                for (const point of history) {
+                    const value = point[field];
+                    if (value === null) {
+                        connected = false;
+                        continue;
+                    }
+                    const progress = elapsed ? (point.sampleUptimeMillis - start) / elapsed : 1;
+                    const x = padding + progress * plotWidth;
+                    const y = height - padding - value / Math.max(1, scaleMax) * plotHeight;
+                    if (connected) ctx.lineTo(x, y);
+                    else ctx.moveTo(x, y);
+                    points.push([x, y]);
+                    connected = true;
+                }
+                ctx.stroke();
+                for (const [x, y] of points) {
+                    ctx.beginPath();
+                    ctx.arc(x, y, 1.75, 0, 2 * Math.PI);
+                    ctx.fill();
+                }
+            }
+        };
+
+        draw();
+        const observer = new ResizeObserver(draw);
+        observer.observe(canvas);
+        window.addEventListener('resize', draw);
+        const unsubscribeTheme = platform.store?.subscribe?.('theme', draw);
+        return () => {
+            observer.disconnect();
+            window.removeEventListener('resize', draw);
+            unsubscribeTheme?.();
+        };
+    }, [history, start, elapsed, scaleMax]);
+
+    const seconds = Math.round(elapsed / 1000);
+    const duration = seconds >= 60 ? `${Math.floor(seconds / 60)} min ${seconds % 60} s` : `${seconds || '<1'} s`;
+    const sampleLabel = sampleCount === 1 ? '1 sample' : `${sampleCount} samples over ${duration}`;
+    const chartDescription = sampleCount ? [
+        `Heap used and committed, ${sampleLabel}.`,
+        describeHeapSeries(history, 'heapUsedBytes', 'Used'),
+        describeHeapSeries(history, 'heapCommittedBytes', 'Committed')
+    ].join(' ') : undefined;
+    return (
+        <div className="thread-viewer-heap-history">
+            <div className="thread-viewer-heap-plot">
+                <div className="thread-viewer-heap-scale" aria-hidden="true">
+                    <span>{sampleCount || maxBytes !== null ? formatHeapBytes(scaleMax) : '—'}</span><span>0 MiB</span>
+                </div>
+                <div className="thread-viewer-heap-series">
+                    <canvas ref={canvasRef} role={sampleCount ? 'img' : undefined} aria-hidden={sampleCount ? undefined : true}
+                        aria-label={chartDescription}
+                        className="thread-viewer-heap-chart" />
+                    {!sampleCount && <span className="thread-viewer-heap-empty">{emptyText}</span>}
+                </div>
+            </div>
+            <div className="thread-viewer-heap-legend">
+                <span className="thread-viewer-heap-used">Used</span>
+                <span className="thread-viewer-heap-committed">Committed</span>
+                {sampleCount > 0 && <span>{sampleCount === 1 ? sampleLabel : `${sampleCount} samples · ${duration}`}</span>}
+            </div>
+        </div>
+    );
+}
+
+function toggleHeapChart() {
+    store.heapExpanded = !store.heapExpanded;
+    emit();
+}
+
+function HeapMemory({ snapshot, history, retained, expanded }) {
+    const { heapUsedBytes = null, heapCommittedBytes = null, heapMaxBytes = null } = snapshot ?? {};
+    const hasHeap = heapUsedBytes !== null || heapCommittedBytes !== null || heapMaxBytes !== null;
+    const sampleCount = history.filter(point => point.heapUsedBytes !== null || point.heapCommittedBytes !== null).length;
+    const emptyText = snapshot && !hasHeap ? 'Heap data unavailable.' : 'Waiting for a timed heap sample.';
+
+    return (
+        <section className="thread-viewer-heap" aria-label="JVM heap">
+            <div className="thread-viewer-heap-summary">
+                <button type="button" className="thread-viewer-heap-toggle" aria-expanded={!!expanded}
+                    title={expanded ? 'Hide the heap chart' : 'Show the heap chart'} onClick={toggleHeapChart}>
+                    <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
+                    <strong>JVM heap</strong>
+                </button>
+                {hasHeap && <>
+                    <span>{heapUsedBytes === null ? 'Used unavailable' : `${formatHeapBytes(heapUsedBytes)} used`}
+                        {' / '}{heapMaxBytes === null ? 'max unavailable' : `${formatHeapBytes(heapMaxBytes)} max`}</span>
+                    <span>{heapCommittedBytes === null ? 'Committed unavailable' : `${formatHeapBytes(heapCommittedBytes)} committed`}</span>
+                </>}
+                {snapshot && !hasHeap && <span>Unavailable</span>}
+                {retained && snapshot && (hasHeap || sampleCount > 0) && <span>Last capture</span>}
+            </div>
+            {expanded && <HeapTrend history={history} maxBytes={heapMaxBytes} sampleCount={sampleCount} emptyText={emptyText} />}
+        </section>
+    );
+}
+
 /* ---- table ----------------------------------------------------------------- */
+
+function displayedAllocationRate(thread) {
+    return isMonitoring() && store.snapshot !== store.allocationBaseline ? null : thread.allocatedMBPerSecond;
+}
 
 const COLUMNS = [
     { key: 'name', label: 'Thread Name', get: t => t.name, width: 320 },
     { key: 'state', label: 'State', get: t => t.state, width: 110 },
     { key: 'cpu', label: 'Lifetime CPU (ms)', get: t => t.cpuMs, num: true, width: 140,
         title: 'Lifetime thread CPU, including work for previous channels; an em dash means unavailable' },
+    { key: 'allocation', label: 'Allocation rate (MB/s)', get: displayedAllocationRate, num: true, width: 148,
+        title: 'Average thread allocations since the previous capture, including objects that were later collected. An em dash means unavailable.' },
     { key: 'category', label: 'Category', get: t => t.category, width: 140 },
     { key: 'blocked', label: 'Blocked', get: t => t.blockedCount, num: true, width: 70 },
     { key: 'waited', label: 'Waited', get: t => t.waitedCount, num: true, width: 70 },
@@ -441,23 +721,69 @@ function ThreadRow({ t }) {
                     else if (!e.repeat) openThread(t.threadId);
                 }
             }} onDoubleClick={() => openThread(t.threadId)}>
-            <td className="truncate mono text-[12px]" title={t.name}>{t.name}</td>
-            <td className="whitespace-nowrap font-[650] text-[12px]" style={color ? { color } : null}>
+            <td className="truncate mono" title={t.name}>{t.name}</td>
+            <td title={t.state} className="font-[650]" style={color ? { color } : null}>
                 {t.state}{t.deadlocked ? ' ⚠' : ''}
             </td>
             <td className="num">{t.cpuMs >= 0 ? t.cpuMs : '—'}</td>
-            <td className="whitespace-nowrap text-[12px]">{t.category}</td>
+            <td className="num">{formatAllocationRate(displayedAllocationRate(t))}</td>
+            <td>{t.category}</td>
             <td className="num">{t.blockedCount}</td>
             <td className="num">{t.waitedCount}</td>
-            <td className="truncate text-[12px]" title={`${t.channelName || ''} [${t.channelId || 'unassigned'}]${t.savedChannelName && t.savedChannelName !== t.channelName ? `; saved name: ${t.savedChannelName}` : ''}`}>{t.channelName || t.channelId || ''}</td>
-            <td className="truncate text-[12px]" title={`${associationLabel(t.associationKind)}; ${t.resolutionStatus}${t.matchReason ? ': ' + t.matchReason : ''}`}>{associationLabel(t.associationKind)}</td>
-            <td className="truncate text-[12px]" title={t.role || ''}>{t.role || ''}</td>
-            <td className="truncate text-[12px]" title={t.connectorName || ''}>{t.connectorName || ''}</td>
+            <td className="truncate" title={`${t.channelName || ''} [${t.channelId || 'unassigned'}]${t.savedChannelName && t.savedChannelName !== t.channelName ? `; saved name: ${t.savedChannelName}` : ''}`}>{t.channelName || t.channelId || ''}</td>
+            <td className="truncate" title={`${associationLabel(t.associationKind)}; ${t.resolutionStatus}${t.matchReason ? ': ' + t.matchReason : ''}`}>{associationLabel(t.associationKind)}</td>
+            <td className="truncate" title={t.role || ''}>{t.role || ''}</td>
+            <td className="truncate" title={t.connectorName || ''}>{t.connectorName || ''}</td>
         </tr>
     );
 }
 
 /* ---- the dashboard tab ------------------------------------------------------ */
+
+function controlButtonProps(control, action, presses) {
+    const intent = { control, action };
+    const dispatch = press => {
+        if (press?.control === store.control) {
+            return press.action?.(press.control);
+        }
+    };
+    return {
+        onPointerDown(e) {
+            if (e.button === 0 && e.isPrimary !== false) {
+                presses.current.pointer = { intent, element: e.currentTarget, id: e.pointerId };
+            }
+        },
+        onPointerCancel(e) {
+            if (presses.current.pointer?.id === e.pointerId) delete presses.current.pointer;
+        },
+        onKeyDown(e) {
+            if (e.key === ' ') {
+                e.preventDefault();
+                if (!e.repeat) presses.current.space = { intent, element: e.currentTarget };
+            } else if (e.key === 'Enter' && e.repeat) {
+                e.preventDefault();
+            }
+        },
+        onKeyUp(e) {
+            if (e.key !== ' ') return;
+            // Some browsers still dispatch a click on Space release after refocus.
+            e.preventDefault();
+            const press = presses.current.space;
+            delete presses.current.space;
+            if (press && press.element === e.currentTarget) return dispatch(press.intent);
+        },
+        onBlur() { delete presses.current.space; },
+        onClick(e) {
+            // Native Enter and click-only assistive activation have their own action.
+            if (e.detail === 0) return dispatch(intent);
+            const press = presses.current.pointer;
+            const id = e.pointerId ?? e.nativeEvent?.pointerId;
+            if (!press || press.element !== e.currentTarget || (id != null && id !== press.id)) return;
+            delete presses.current.pointer;
+            return dispatch(press.intent);
+        }
+    };
+}
 
 function ThreadViewerTab() {
     ensureStyle();
@@ -466,11 +792,24 @@ function ThreadViewerTab() {
     const [, force] = React.useReducer(x => x + 1, 0);
     React.useEffect(() => {
         store.listeners.add(force);
+        store.mountedViews++;
         syncWithServer();
-        return () => store.listeners.delete(force);
+        return () => {
+            store.listeners.delete(force);
+            store.mountedViews--;
+        };
     }, []);
 
-    const { monitoring, starting, snapshot, error, notInstalledStatus, filters, sort } = store;
+    const { control, snapshot, error, notInstalledStatus, filters, sort, heapHistory } = store;
+    const { phase, notice } = control;
+    const monitoring = phase === 'active';
+    const starting = phase === 'starting';
+    const stopping = phase === 'stopping';
+    const pending = starting || stopping;
+    const unresolvedRun = phase === 'startUnconfirmed' || phase === 'stopUnconfirmed';
+    const pressedActions = React.useRef({});
+    const mainAction = pending ? null : monitoring ? stopMonitoring : startMonitoring;
+    const mainLabel = monitoring ? 'Stop Monitoring' : 'Start Monitoring';
 
     const setFilter = (key, value) => {
         store.filters = { ...store.filters, [key]: value };
@@ -500,7 +839,18 @@ function ThreadViewerTab() {
 
     // Status line — Swing statusLabel parity.
     let status;
-    if (monitoring) {
+    if (starting) {
+        status = 'Starting monitoring…';
+    } else if (stopping) {
+        status = 'Stopping monitoring on the engine…';
+    } else if (unresolvedRun || notice) {
+        status = {
+            startUnconfirmed: 'The engine has not confirmed the start. Start again or stop this run.',
+            stopUnconfirmed: 'The engine has not confirmed the stop. Retry stop.',
+            superseded: 'Local polling stopped. A newer monitoring run is active on the engine.',
+            ended: 'This monitoring run has ended.'
+        }[notice ?? phase];
+    } else if (monitoring) {
         status = snapshot
             ? `Threads: ${snapshot.totalThreadCount}  |  Daemon: ${snapshot.daemonThreadCount}  |  Peak: ${snapshot.peakThreadCount}`
             : 'Starting…';
@@ -513,24 +863,22 @@ function ThreadViewerTab() {
 
     let emptyText = null;
     if (notInstalledStatus !== null) {
-        emptyText = `The Thread Viewer engine plugin is not installed on this engine (${EXT} answered ${notInstalledStatus}). `
-            + 'Install the thread-viewer extension and restart the engine.';
+        emptyText = `Thread Viewer is unavailable on this engine (HTTP ${notInstalledStatus}). `
+            + 'Check that matching Thread Viewer components are installed and reconnect.';
     } else if (!snapshot) {
         emptyText = monitoring
             ? (error ? `Thread snapshot unavailable: ${error}` : 'Waiting for the first thread snapshot…')
-            : 'Click Start Monitoring to begin capturing thread snapshots.';
+            : starting ? 'Waiting for the engine…' : 'Click Start Monitoring to begin capturing thread snapshots.';
     } else if (!rows.length) {
         emptyText = 'No threads match the current filters.';
     }
 
     return (
         <div className="thread-viewer-panel flex flex-col h-full min-h-0">
-            {/* toolbar: monitoring controls + filters + status */}
             <div className="taskbar thread-viewer-toolbar">
-                <button type="button" className={'btn btn-sm ' + (monitoring ? '' : 'btn-primary')}
-                    disabled={starting}
-                    onClick={monitoring ? stopMonitoring : startMonitoring}>
-                    {monitoring ? 'Stop Monitoring' : 'Start Monitoring'}
+                <button type="button" className={'btn btn-sm ' + (monitoring || pending ? '' : 'btn-primary')}
+                    aria-disabled={pending || undefined} {...controlButtonProps(control, mainAction, pressedActions)}>
+                    {mainLabel}
                 </button>
                 <button type="button" className="btn btn-sm" disabled={!monitoring}
                     title="Fetch a snapshot now" onClick={fetchSnapshot}>
@@ -577,15 +925,23 @@ function ThreadViewerTab() {
                     {associations.map(kind => <option key={kind} value={kind}>{associationLabel(kind)}</option>)}
                 </select>
                 <button type="button" className="btn btn-sm" onClick={clearFilters}>Clear Filters</button>
-                <span className="flex-1" />
+            </div>
+            <div className="thread-viewer-diagnostics">
                 {snapshot && snapshot.deadlockDetected && (
-                    <span className="text-err font-bold">DEADLOCK DETECTED</span>
+                    <span role="alert" className="text-err font-bold">DEADLOCK DETECTED</span>
                 )}
-                <span role="status" className={'thread-viewer-status ' + (error && monitoring ? 'text-err' : 'text-text-faint')}>{status}</span>
+                <span role="status" className={'thread-viewer-status ' + ((error && monitoring) || unresolvedRun ? 'text-err' : 'text-text-faint')}>{status}</span>
+                {unresolvedRun &&
+                    <button type="button" className="btn btn-sm" {...controlButtonProps(control, stopMonitoring, pressedActions)}>
+                        {phase === 'startUnconfirmed' ? 'Stop this run' : 'Retry stop'}
+                    </button>}
             </div>
 
+            <HeapMemory snapshot={snapshot} history={heapHistory} expanded={store.heapExpanded}
+                retained={!monitoring || !store.allocationBaseline || !!error} />
+
             {/* scrollable thread table */}
-            <div className="flex-1 min-h-0 overflow-auto">
+            <div className="thread-viewer-table-viewport flex-1 min-h-0 overflow-auto">
                 <table className="dt dt-resizable thread-viewer w-full table-fixed"
                     style={{ minWidth: COLUMNS.reduce((sum, col) => sum + (store.colWidths[col.key] ?? col.width ?? 140), 0) + 'px' }}>
                     <colgroup>
@@ -599,10 +955,10 @@ function ThreadViewerTab() {
                     <thead>
                         <tr>
                             {COLUMNS.map((col, i) => (
-                                <th key={col.key}
+                                <th key={col.key} scope="col"
                                     className="sortable"
                                     title={col.title || ('Sort by ' + col.label)}
-                                    aria-sort={sort.key === col.key ? (sort.dir === 'desc' ? 'descending' : 'ascending') : 'none'}>
+                                    aria-sort={sort.key === col.key ? (sort.dir === 'desc' ? 'descending' : 'ascending') : undefined}>
                                     <button type="button" className="thread-viewer-sort" onClick={() => setSort(col.key)}
                                         aria-label={'Sort by ' + col.label}>
                                     {col.label}
@@ -631,6 +987,15 @@ function ThreadViewerTab() {
 }
 
 export function register(platform) {
+    let userId = signedInUserId();
+    platform.store?.subscribe?.('user', () => {
+        const nextUserId = signedInUserId();
+        if (nextUserId !== userId) {
+            userId = nextUserId;
+            resetSession();
+            if (userId && store.mountedViews) syncWithServer();
+        }
+    });
     platform.registerDashboardTab({
         id: 'thread-viewer',
         label: 'Thread Viewer',

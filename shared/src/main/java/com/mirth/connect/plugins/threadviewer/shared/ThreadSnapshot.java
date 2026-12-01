@@ -12,6 +12,12 @@ public class ThreadSnapshot implements Serializable {
     private static final long serialVersionUID = 1L;
 
     private long timestamp;
+    // Time since JVM start at the allocation sample, for comparing counters across captures.
+    private Long sampleUptimeMillis;
+    private Long jvmStartTimeMillis;
+    private Long heapUsedBytes;
+    private Long heapCommittedBytes;
+    private Long heapMaxBytes;
     private int totalThreadCount;
     private int daemonThreadCount;
     private int peakThreadCount;
@@ -27,6 +33,16 @@ public class ThreadSnapshot implements Serializable {
 
     public long getTimestamp() { return timestamp; }
     public void setTimestamp(long timestamp) { this.timestamp = timestamp; }
+    public Long getSampleUptimeMillis() { return sampleUptimeMillis; }
+    public void setSampleUptimeMillis(Long sampleUptimeMillis) { this.sampleUptimeMillis = sampleUptimeMillis; }
+    public Long getJvmStartTimeMillis() { return jvmStartTimeMillis; }
+    public void setJvmStartTimeMillis(Long jvmStartTimeMillis) { this.jvmStartTimeMillis = jvmStartTimeMillis; }
+    public Long getHeapUsedBytes() { return heapUsedBytes; }
+    public void setHeapUsedBytes(Long heapUsedBytes) { this.heapUsedBytes = heapUsedBytes; }
+    public Long getHeapCommittedBytes() { return heapCommittedBytes; }
+    public void setHeapCommittedBytes(Long heapCommittedBytes) { this.heapCommittedBytes = heapCommittedBytes; }
+    public Long getHeapMaxBytes() { return heapMaxBytes; }
+    public void setHeapMaxBytes(Long heapMaxBytes) { this.heapMaxBytes = heapMaxBytes; }
     public int getTotalThreadCount() { return totalThreadCount; }
     public void setTotalThreadCount(int totalThreadCount) { this.totalThreadCount = totalThreadCount; }
     public int getDaemonThreadCount() { return daemonThreadCount; }

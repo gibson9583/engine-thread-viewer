@@ -21,15 +21,29 @@
 }
 @source "./plugin.jsx";
 
-/* Keep the host's controls, table typography and theme tokens. Only the dock's
-   sizing and accessible sort-button reset need plugin-specific rules. Scoped,
-   unlayered rules also work with hosts whose form rules are unlayered. */
+.thread-viewer-panel {
+  container: thread-viewer / size;
+}
+
+/* Keep the host's controls, table typography and theme tokens. */
 .thread-viewer-panel .thread-viewer-toolbar {
   flex: none;
+  max-block-size: max(3rem, 25cqh);
+  overflow-y: auto;
   gap: 6px;
   padding: 6px 8px;
+  padding-inline-start: 13px; /* Match the dashboard dock tabs. */
   background: var(--bg2);
   font-size: 11px;
+}
+/* Reclaim the extra inset so the toolbar controls wrap at the same width. */
+.thread-viewer-panel .thread-viewer-toolbar > .sep {
+  margin-inline-start: 0;
+}
+.thread-viewer-toolbar .btn[aria-disabled="true"] {
+  opacity: 0.42;
+  cursor: not-allowed;
+  transform: none;
 }
 .thread-viewer-toolbar select {
   width: auto;
@@ -45,9 +59,25 @@
   min-width: 0;
   height: 31px;
 }
-.thread-viewer-toolbar .thread-viewer-status {
+.thread-viewer-diagnostics {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 12px;
+  padding: 2px 8px 2px 13px;
+  background: var(--bg2);
+  font-size: 11px;
+}
+.thread-viewer-diagnostics .thread-viewer-status {
   min-width: 0;
+  max-block-size: 3lh;
+  overflow-y: auto;
   overflow-wrap: anywhere;
+}
+/* Match the dashboard channel row's content height, with density padding inherited from .dt. */
+.thread-viewer tbody td {
+  line-height: 19px;
 }
 .thread-viewer .thread-viewer-sort {
   appearance: none;
@@ -70,4 +100,122 @@
   outline: 2px solid var(--accent);
   outline-offset: -2px;
   border-radius: 2px;
+}
+
+.thread-viewer-panel .thread-viewer-heap {
+  container: thread-viewer-heap / inline-size;
+  flex: none;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg1);
+  color: var(--text-dim);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+/* Fit the sticky header, one complete row and a horizontal scrollbar at
+   each Web Administrator table density. The outer dock can then scroll. */
+.thread-viewer-heap + .thread-viewer-table-viewport {
+  min-block-size: calc(3.5rem + 2 * var(--head-pad-y, 7px) + 2 * var(--row-pad-y, 5px));
+}
+.thread-viewer-heap-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 4px 8px;
+}
+.thread-viewer-heap-summary strong {
+  color: var(--text);
+}
+.thread-viewer-heap-toggle {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.thread-viewer-heap-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: 2px;
+}
+.thread-viewer-heap-history {
+  margin: 0;
+  padding: 2px 8px 6px;
+}
+.thread-viewer-heap-plot {
+  display: flex;
+  gap: 8px;
+}
+.thread-viewer-heap-scale {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  justify-content: space-between;
+  text-align: end;
+}
+.thread-viewer-heap-series {
+  position: relative;
+  flex: 1 1 0;
+  min-inline-size: 0;
+  border-block: 1px solid var(--line);
+}
+.thread-viewer-heap-chart {
+  display: block;
+  inline-size: 100%;
+  block-size: 76px;
+}
+.thread-viewer-heap-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding-inline: 6px;
+  text-align: center;
+}
+.thread-viewer-heap-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  margin-top: 4px;
+}
+.thread-viewer-heap-used::before, .thread-viewer-heap-committed::before {
+  content: '';
+  display: inline-block;
+  width: 14px;
+  margin-inline-end: 5px;
+  vertical-align: middle;
+}
+.thread-viewer-heap-used::before { border-top: 2px solid var(--accent); }
+.thread-viewer-heap-committed::before { border-top: 2px dashed var(--text-dim); }
+
+@container thread-viewer-heap (max-width: 42rem) {
+  .thread-viewer-heap-chart {
+    block-size: 60px;
+  }
+}
+
+@container thread-viewer (max-height: 22rem) {
+  .thread-viewer-heap-chart {
+    block-size: 40px;
+  }
+}
+/* Keep the chart and a thread row in view together in a shallow dock. The
+   summary stays on one scrollable row at this size. */
+@container thread-viewer (max-height: 18rem) {
+  .thread-viewer-heap-summary {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+  }
+  .thread-viewer-heap-summary > * {
+    flex: none;
+  }
+  .thread-viewer-heap-chart {
+    block-size: 32px;
+  }
 }

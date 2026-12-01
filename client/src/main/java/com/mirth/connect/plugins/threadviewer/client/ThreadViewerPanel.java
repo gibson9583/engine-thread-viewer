@@ -6,24 +6,34 @@ import java.awt.Dimension;
 import java.awt.Font;
 import java.awt.Point;
 import java.awt.event.ActionEvent;
+import java.awt.event.MouseEvent;
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Files;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import javax.swing.BorderFactory;
+import javax.swing.DefaultButtonModel;
 import javax.swing.JButton;
 import javax.swing.JComboBox;
 import javax.swing.JFileChooser;
@@ -46,6 +56,7 @@ import javax.swing.event.DocumentListener;
 import javax.swing.event.ListSelectionEvent;
 import javax.swing.table.AbstractTableModel;
 import javax.swing.table.DefaultTableCellRenderer;
+import javax.swing.table.JTableHeader;
 import javax.swing.table.TableRowSorter;
 
 import org.apache.logging.log4j.LogManager;
@@ -53,35 +64,49 @@ import org.apache.logging.log4j.Logger;
 
 import com.mirth.connect.client.ui.UIConstants;
 import com.mirth.connect.plugins.threadviewer.client.ThreadPresentation.ChannelOption;
+import com.mirth.connect.plugins.threadviewer.shared.MonitoringSnapshot;
+import com.mirth.connect.plugins.threadviewer.shared.MonitoringState;
 import com.mirth.connect.plugins.threadviewer.shared.ThreadInfo;
 import com.mirth.connect.plugins.threadviewer.shared.ThreadSnapshot;
+import com.mirth.connect.plugins.threadviewer.shared.ThreadViewerServletInterface;
 
 import net.miginfocom.swing.MigLayout;
 
 public class ThreadViewerPanel extends JPanel {
 
-    interface SnapshotApi {
-        void activate() throws Exception;
-        void deactivate();
-        ThreadSnapshot fetchSnapshot() throws Exception;
+    private record MonitoringRun(ThreadViewerServletInterface servlet, String id) {}
+    private enum Phase { IDLE, LOOKING_UP, ACTIVATING, ACTIVE, STOPPING, START_UNCONFIRMED, STOP_UNCONFIRMED }
+    private enum ActivationDispatch { QUEUED, DISPATCHED, CANCELED }
+    private record Control(Phase phase, MonitoringRun target, Control previous, AtomicReference<ActivationDispatch> dispatch) {
+        Control(Phase phase, MonitoringRun target, Control previous) {
+            this(phase, target, previous, null);
+        }
     }
 
     private static final Logger logger = LogManager.getLogger(ThreadViewerPanel.class);
 
     private static final int POLL_INTERVAL_SECONDS = 5;
+    private static final int SESSION_STOP_TIMEOUT_SECONDS = 3;
     private static final Color BORDER_COLOR = new Color(180, 180, 180);
+    private static final int CPU_COLUMN = 2;
+    private static final int ALLOCATION_COLUMN = 3;
+    private static final String ALLOCATION_TOOLTIP = "Megabytes allocated per second by this thread over the last sampling interval. "
+            + "One MB is 1,000,000 bytes. Shared threads may serve several channels.";
 
     private static final String[] COLUMN_NAMES = {
-        "Thread Name", "State", "Lifetime CPU (ms)", "Category",
+        "Thread Name", "State", "Lifetime CPU (ms)", "Allocation rate (MB/s)", "Category",
         "Blocked", "Waited", "Channel", "Connector", "Role", "Association"
     };
 
     // Controls
     private final JButton toggleBtn;
+    private final JButton retryStopBtn;
     private final JButton refreshBtn;
     private final JButton exportBtn;
     private final JLabel statusLabel;
     private final JLabel deadlockLabel;
+    private final JLabel heapLabel;
+    private final HeapTrend heapTrend;
     private final JTextField searchField;
     private final JComboBox<ChannelOption> channelCombo;
     private final JComboBox<String> categoryCombo;
@@ -96,31 +121,33 @@ public class ThreadViewerPanel extends JPanel {
 
     // Cached snapshot — retained after stop for browsing and export
     private final AtomicReference<ThreadSnapshot> lastSnapshot = new AtomicReference<>();
+    private final ThreadMemoryHistory memoryHistory = new ThreadMemoryHistory();
 
     // State
-    private final AtomicBoolean monitoring = new AtomicBoolean(false);
-    private final AtomicLong refreshPendingGeneration = new AtomicLong(-1);
-    private final AtomicLong generation = new AtomicLong();
-    private final Object controlLock = new Object();
-    private long activatedGeneration = -1;
+    private boolean refreshPending;
+    // The EDT owns transitions. Workers only read or post a result for their captured state.
+    private volatile Control control = new Control(Phase.IDLE, null, null);
+    // Start, Stop and retry reach the engine in click order, independently of slow captures.
+    private final ExecutorService controls = new ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(), task -> {
+                Thread worker = new Thread(task, "plugin-ThreadViewer-control");
+                worker.setDaemon(true);
+                return worker;
+            });
     private volatile boolean updatingChannels = false;
     private boolean updatingThreads;
     private long detailRevision;
-    private final AtomicReference<ScheduledExecutorService> schedulerRef = new AtomicReference<>();
-    private volatile ScheduledFuture<?> pollFuture;
-    private final SnapshotApi api;
+    private ScheduledExecutorService scheduler;
+    private ScheduledFuture<?> pollFuture;
+    private final Supplier<ThreadViewerServletInterface> servlets;
 
     public ThreadViewerPanel() {
-        this(new SnapshotApi() {
-            @Override public void activate() throws Exception { ThreadViewerApiClient.activate(); }
-            @Override public void deactivate() { ThreadViewerApiClient.deactivate(); }
-            @Override public ThreadSnapshot fetchSnapshot() throws Exception { return ThreadViewerApiClient.fetchSnapshot(); }
-        });
+        this(ThreadViewerApiClient::getServlet);
     }
 
-    ThreadViewerPanel(SnapshotApi api) {
+    ThreadViewerPanel(Supplier<ThreadViewerServletInterface> servlets) {
         super(new MigLayout("insets 4, fill, wrap 1", "[grow,fill]", "[][grow,fill]"));
-        this.api = api;
+        this.servlets = servlets;
         setBackground(UIConstants.BACKGROUND_COLOR);
 
         // ── Controls section ─────────────────────────────────
@@ -132,8 +159,13 @@ public class ThreadViewerPanel extends JPanel {
                 "Controls", TitledBorder.DEFAULT_JUSTIFICATION,
                 TitledBorder.DEFAULT_POSITION));
 
-        toggleBtn = new JButton("Start Monitoring");
-        toggleBtn.addActionListener(e -> toggleMonitoring());
+        toggleBtn = monitoringButton("Start Monitoring", () -> {
+            if (control.phase() == Phase.ACTIVE) stopOnEngine(control.target());
+            else activateMonitoring();
+        });
+        retryStopBtn = monitoringButton("Retry stop", () -> stopOnEngine(control.target()));
+        retryStopBtn.setEnabled(false);
+        retryStopBtn.setVisible(false);
 
         refreshBtn = new JButton("Refresh Now");
         refreshBtn.setEnabled(false);
@@ -151,11 +183,21 @@ public class ThreadViewerPanel extends JPanel {
         JPanel btnRow = new JPanel(new MigLayout("insets 0, gap 8"));
         btnRow.setBackground(UIConstants.BACKGROUND_COLOR);
         btnRow.add(toggleBtn);
+        btnRow.add(retryStopBtn, "hidemode 3");
         btnRow.add(refreshBtn);
         btnRow.add(exportBtn);
         btnRow.add(statusLabel);
         btnRow.add(deadlockLabel);
         controlPanel.add(btnRow, "span 2, growx");
+
+        heapLabel = new JLabel("JVM heap —");
+        heapLabel.setToolTipText("Used heap, JVM heap limit, and heap memory reserved by the JVM.");
+        heapTrend = new HeapTrend();
+        JPanel heapRow = new JPanel(new MigLayout("insets 0, gap 8, hidemode 3"));
+        heapRow.setOpaque(false);
+        heapRow.add(heapLabel);
+        heapRow.add(heapTrend);
+        controlPanel.add(heapRow, "span 2, left");
 
         // Filters
         searchField = new JTextField();
@@ -210,22 +252,52 @@ public class ThreadViewerPanel extends JPanel {
         table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         table.setGridColor(UIConstants.GRID_COLOR);
         table.getColumnModel().getColumn(1).setCellRenderer(new StateCellRenderer());
-        table.getColumnModel().getColumn(2).setCellRenderer(new DefaultTableCellRenderer() {
+        table.getColumnModel().getColumn(CPU_COLUMN).setCellRenderer(new DefaultTableCellRenderer() {
             @Override protected void setValue(Object value) {
                 setHorizontalAlignment(javax.swing.SwingConstants.RIGHT);
                 super.setValue(value != null ? value : "Unavailable");
             }
         });
+        table.getColumnModel().getColumn(ALLOCATION_COLUMN).setCellRenderer(new DefaultTableCellRenderer() {
+            @Override protected void setValue(Object value) {
+                setHorizontalAlignment(javax.swing.SwingConstants.RIGHT);
+                if (value instanceof Double rate && !rate.isNaN()) {
+                    super.setValue(rate > 0 && rate < 0.01 ? "<0.01" : String.format(Locale.ROOT, "%.2f", rate));
+                } else {
+                    super.setValue("—");
+                }
+            }
+        });
+        table.setTableHeader(new JTableHeader(table.getColumnModel()) {
+            @Override public String getToolTipText(MouseEvent event) {
+                int column = columnAtPoint(event.getPoint());
+                return column >= 0 && table.convertColumnIndexToModel(column) == ALLOCATION_COLUMN
+                        ? ALLOCATION_TOOLTIP : super.getToolTipText(event);
+            }
+        });
 
-        int[] widths = {280, 100, 125, 120, 60, 60, 150, 130, 150, 130};
+        int[] widths = {280, 100, 125, 140, 120, 60, 60, 150, 130, 150, 130};
         for (int i = 0; i < widths.length; i++) {
             table.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
         }
+        JTableHeader header = table.getTableHeader();
+        int allocationWidth = header.getFontMetrics(header.getFont()).stringWidth(COLUMN_NAMES[ALLOCATION_COLUMN]) + 24;
+        table.getColumnModel().getColumn(ALLOCATION_COLUMN).setMinWidth(allocationWidth);
 
-        sorter = new TableRowSorter<>(tableModel);
+        sorter = new TableRowSorter<>(tableModel) {
+            @Override public Comparator<?> getComparator(int column) {
+                if (column == ALLOCATION_COLUMN && getSortKeys().stream().anyMatch(key ->
+                        key.getColumn() == column && key.getSortOrder() == SortOrder.DESCENDING)) {
+                    // NaN sorts last naturally in ascending order. Keep it last when the sorter reverses this comparison.
+                    return Comparator.comparingDouble((Double rate) -> rate.isNaN() ? Double.NEGATIVE_INFINITY : rate);
+                }
+                return super.getComparator(column);
+            }
+        };
+        sorter.setSortsOnUpdates(true);
         table.setRowSorter(sorter);
         sorter.setSortKeys(List.of(
-                new javax.swing.RowSorter.SortKey(2, SortOrder.DESCENDING)));
+                new javax.swing.RowSorter.SortKey(CPU_COLUMN, SortOrder.DESCENDING)));
         table.getSelectionModel().addListSelectionListener(this::onThreadSelected);
 
         JScrollPane tableScroll = new JScrollPane(table);
@@ -246,180 +318,374 @@ public class ThreadViewerPanel extends JPanel {
 
     // ── Monitoring lifecycle ─────────────────────────────────
 
-    private void toggleMonitoring() {
-        if (monitoring.get()) {
-            deactivateMonitoring();
-        } else {
-            activateMonitoring();
+    private JButton monitoringButton(String label, Runnable action) {
+        class CommandModel extends DefaultButtonModel {
+            private Control pressedState;
+
+            @Override public void setPressed(boolean pressed) {
+                if (pressed && !isPressed() && isEnabled()) {
+                    pressedState = control;
+                } else if (!pressed && isPressed() && pressedState != control) {
+                    setArmed(false);
+                }
+                super.setPressed(pressed);
+                if (!pressed) pressedState = null;
+            }
+
+            void execute() {
+                if (pressedState == control) action.run();
+            }
         }
+        JButton button = new JButton(label);
+        CommandModel model = new CommandModel();
+        button.setModel(model);
+        button.addActionListener(e -> model.execute());
+        return button;
+    }
+
+    private void setControl(Control next) {
+        control = next;
+        Phase phase = next.phase();
+        toggleBtn.setText(phase == Phase.ACTIVE ? "Stop Monitoring" : "Start Monitoring");
+        toggleBtn.setEnabled(phase != Phase.LOOKING_UP && phase != Phase.ACTIVATING && phase != Phase.STOPPING);
+        boolean startRecovery = phase == Phase.START_UNCONFIRMED;
+        boolean stopAvailable = startRecovery || phase == Phase.STOP_UNCONFIRMED;
+        retryStopBtn.setText(startRecovery ? "Stop this run" : "Retry stop");
+        retryStopBtn.setEnabled(stopAvailable);
+        retryStopBtn.setVisible(stopAvailable);
+        refreshBtn.setEnabled(phase == Phase.ACTIVE);
     }
 
     public void activateMonitoring() {
         if (!SwingUtilities.isEventDispatchThread()) {
-            SwingUtilities.invokeLater(this::activateMonitoring);
+            Control expected = control;
+            SwingUtilities.invokeLater(() -> {
+                if (control == expected) activateMonitoring();
+            });
             return;
         }
-        if (!monitoring.compareAndSet(false, true)) {
-            return;
-        }
-        long currentGeneration = generation.incrementAndGet();
-        refreshPendingGeneration.set(-1);
+        Control previous = control;
+        if (previous.phase() != Phase.IDLE && previous.phase() != Phase.START_UNCONFIRMED
+                && previous.phase() != Phase.STOP_UNCONFIRMED) return;
 
-        toggleBtn.setText("Stop Monitoring");
-        refreshBtn.setEnabled(false);
+        Control lookup = new Control(Phase.LOOKING_UP, null, previous);
+        setControl(lookup);
+        memoryHistory.reset();
+        setLastMemoryCaptureVisible(false);
         statusLabel.setText("Starting...");
 
-        ScheduledExecutorService newScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "plugin-ThreadViewer-poller");
-            t.setDaemon(true);
-            return t;
-        });
-        schedulerRef.set(newScheduler);
-
-        newScheduler.execute(() -> {
+        controls.execute(() -> {
+            if (control != lookup) return;
             try {
-                synchronized (controlLock) {
-                    if (!isCurrent(currentGeneration)) return;
-                    api.activate();
-                    activatedGeneration = currentGeneration;
-                    if (!isCurrent(currentGeneration)) {
-                        deactivateServer(currentGeneration);
-                        return;
-                    }
-                }
-                SwingUtilities.invokeLater(() -> {
-                    if (isCurrent(currentGeneration)) startPolling(currentGeneration, newScheduler);
-                });
+                var servlet = servlets.get();
+                MonitoringState state = requireState(servlet.getMonitoringState());
+                SwingUtilities.invokeLater(() -> finishLookup(lookup, servlet, state));
             } catch (Exception e) {
-                logger.error("Failed to activate thread monitoring", e);
-                final String msg = e.getClass().getName() + ": " + e.getMessage();
+                logger.error("Failed to read thread monitoring state", e);
                 SwingUtilities.invokeLater(() -> {
-                    if (!isCurrent(currentGeneration)) return;
-                    monitoring.set(false);
-                    schedulerRef.compareAndSet(newScheduler, null);
-                    newScheduler.shutdown();
-                    toggleBtn.setText("Start Monitoring");
-                    refreshBtn.setEnabled(false);
-                    statusLabel.setText("Monitoring stopped.");
-                    JOptionPane.showMessageDialog(ThreadViewerPanel.this,
-                        "Failed to activate thread monitoring:\n" + msg,
-                        "Thread Viewer", JOptionPane.ERROR_MESSAGE);
+                    if (control != lookup) return;
+                    restoreBeforeLookup(previous);
+                    if (previous.phase() == Phase.IDLE) {
+                        statusLabel.setText("Monitoring could not start: " + e.getMessage());
+                    }
                 });
             }
         });
+    }
+
+    private void finishLookup(Control lookup, ThreadViewerServletInterface servlet, MonitoringState state) {
+        if (control != lookup) return;
+        Control previous = lookup.previous();
+        if (previous.phase() == Phase.STOP_UNCONFIRMED && previous.target().id().equals(state.getRunId())) {
+            // A timed-out Stop can still arrive. Do not reuse that run ID.
+            restoreBeforeLookup(previous);
+            return;
+        }
+        if (previous.phase() == Phase.START_UNCONFIRMED && !previous.target().id().equals(state.getRunId())) {
+            finishMonitoring(state.isActive());
+            return;
+        }
+        MonitoringRun target = new MonitoringRun(servlet, state.getRunId());
+        if (state.isActive()) {
+            startPolling(target);
+            return;
+        }
+
+        Control activation = new Control(Phase.ACTIVATING, target, previous, new AtomicReference<>(ActivationDispatch.QUEUED));
+        setControl(activation);
+        controls.execute(() -> activateRun(activation));
+    }
+
+    private void activateRun(Control activation) {
+        if (control != activation
+                || !activation.dispatch().compareAndSet(ActivationDispatch.QUEUED, ActivationDispatch.DISPATCHED)) return;
+        MonitoringRun target = activation.target();
+        MonitoringState state = null;
+        try {
+            state = requireState(target.servlet().activateRun(target.id()));
+        } catch (Exception failure) {
+            if (control != activation) return;
+            logger.warn("Engine did not confirm the monitoring start", failure);
+            try {
+                state = requireState(target.servlet().getMonitoringState());
+            } catch (Exception reconciliationFailure) {
+                logger.warn("Failed to reconcile the monitoring start", reconciliationFailure);
+            }
+        }
+
+        MonitoringState result = state;
+        SwingUtilities.invokeLater(() -> {
+            if (control != activation) return;
+            if (result != null && result.isActiveRun(target.id())) {
+                startPolling(target);
+            } else if (result != null && !result.getRunId().equals(target.id())) {
+                finishMonitoring(result.isActive());
+            } else {
+                showUnconfirmed(Phase.START_UNCONFIRMED, target);
+            }
+        });
+    }
+
+    private void restoreBeforeLookup(Control previous) {
+        if (previous.phase() == Phase.IDLE) {
+            finishMonitoring(false);
+        } else {
+            showUnconfirmed(previous.phase(), previous.target());
+        }
     }
 
     public void deactivateMonitoring() {
+        Control expected = control;
         if (!SwingUtilities.isEventDispatchThread()) {
-            SwingUtilities.invokeLater(this::deactivateMonitoring);
-            return;
+            SwingUtilities.invokeLater(() -> deactivateMonitoring(expected));
+        } else {
+            deactivateMonitoring(expected);
         }
-        if (!monitoring.compareAndSet(true, false)) {
-            return;
+    }
+
+    private void deactivateMonitoring(Control expected) {
+        Control current = control;
+        if (current == expected && current.phase() == Phase.ACTIVE) {
+            stopOnEngine(current.target());
         }
-        long stoppedGeneration = generation.getAndIncrement();
+    }
+
+    private void stopLocalPolling() {
         stopPolling();
-
-        toggleBtn.setText("Start Monitoring");
-        refreshBtn.setEnabled(false);
-        ThreadSnapshot snap = lastSnapshot.get();
-        String threadCount = snap != null
-                ? String.format("Monitoring stopped. (Last snapshot: %d threads)",
-                    snap.getTotalThreadCount())
-                : "Monitoring stopped.";
-        statusLabel.setText(threadCount);
-
-        ScheduledExecutorService sched = schedulerRef.getAndSet(null);
-        if (sched != null && !sched.isShutdown()) {
-            // Cleanup runs outside the executor so a canceled queued task cannot lose deactivation.
-            Thread cleanup = new Thread(() -> {
-                shutdownScheduler(sched);
-                deactivateServer(stoppedGeneration);
-            }, "plugin-ThreadViewer-cleanup");
-            cleanup.setDaemon(true);
-            cleanup.start();
+        refreshPending = false;
+        memoryHistory.clearAllocationBaseline();
+        setLastMemoryCaptureVisible(true);
+        if (scheduler != null) {
+            scheduler.shutdownNow();
+            scheduler = null;
         }
     }
 
-    private boolean isCurrent(long expectedGeneration) {
-        return monitoring.get() && generation.get() == expectedGeneration;
-    }
-
-    private void deactivateServer(long expectedGeneration) {
-        synchronized (controlLock) {
-            if (activatedGeneration == expectedGeneration) {
-                api.deactivate();
-                activatedGeneration = -1;
+    private void stopOnEngine(MonitoringRun target) {
+        if (target == null) return;
+        Control stopping = new Control(Phase.STOPPING, target, null);
+        setControl(stopping);
+        stopLocalPolling();
+        statusLabel.setText("Stopping monitoring on the engine…");
+        controls.execute(() -> {
+            if (control != stopping) return;
+            MonitoringState state = null;
+            try {
+                state = requireState(target.servlet().deactivateRun(target.id()));
+            } catch (Exception e) {
+                logger.warn("Engine did not confirm the monitoring stop", e);
             }
-        }
+
+            MonitoringState result = state;
+            SwingUtilities.invokeLater(() -> {
+                if (control != stopping) return;
+                if (result == null || result.getRunId().equals(target.id())) {
+                    showUnconfirmed(Phase.STOP_UNCONFIRMED, target);
+                } else {
+                    finishMonitoring(result.isActive());
+                }
+            });
+        });
     }
 
-    private void shutdownScheduler(ScheduledExecutorService sched) {
-        if (sched == null) return;
-        sched.shutdown();
-        try {
-            if (!sched.awaitTermination(5, TimeUnit.SECONDS)) sched.shutdownNow();
-        } catch (InterruptedException e) {
-            sched.shutdownNow();
-            Thread.currentThread().interrupt();
+    private static MonitoringState requireState(MonitoringState state) throws IOException {
+        if (state == null || state.getRunId() == null || state.getRunId().isBlank()) {
+            throw new IOException("The engine returned an invalid monitoring state.");
         }
+        return state;
     }
 
     // ── Polling ──────────────────────────────────────────────
 
-    private void startPolling(long currentGeneration, ScheduledExecutorService sched) {
-        if (isCurrent(currentGeneration) && !sched.isShutdown()) {
-            refreshBtn.setEnabled(true);
-            pollFuture = sched.scheduleWithFixedDelay(
-                    () -> fetchSnapshot(currentGeneration), 0, POLL_INTERVAL_SECONDS, TimeUnit.SECONDS);
-        }
+    private void startPolling(MonitoringRun target) {
+        Control active = new Control(Phase.ACTIVE, target, null);
+        scheduler = Executors.newSingleThreadScheduledExecutor(task -> {
+            Thread worker = new Thread(task, "plugin-ThreadViewer-poller");
+            worker.setDaemon(true);
+            return worker;
+        });
+        setControl(active);
+        statusLabel.setText("Waiting for first capture...");
+        schedulePolls(scheduler, active, 0);
+    }
+
+    private void schedulePolls(ScheduledExecutorService sched, Control active, long initialDelay) {
+        pollFuture = sched.scheduleWithFixedDelay(
+                () -> fetchSnapshot(active), initialDelay, POLL_INTERVAL_SECONDS, TimeUnit.SECONDS);
     }
 
     private void stopPolling() {
-        ScheduledFuture<?> f = pollFuture;
-        if (f != null) { f.cancel(false); pollFuture = null; }
+        if (pollFuture != null) {
+            pollFuture.cancel(false);
+            pollFuture = null;
+        }
+    }
+
+    void stopForSessionEnd() {
+        endSession(false);
     }
 
     public void reset() {
-        SwingUtilities.invokeLater(() -> {
-            deactivateMonitoring();
-            generation.incrementAndGet();
-            lastSnapshot.set(null);
-            tableModel.setThreads(new ArrayList<>());
-            channelCombo.setSelectedIndex(0);
-            updateChannelFilter(new ThreadSnapshot());
-            clearFilters();
-            deadlockLabel.setText("");
-            statusLabel.setText("Monitoring stopped.");
-            exportBtn.setEnabled(false);
-            stackArea.setText("Select a thread to view its stack trace.");
-        });
+        endSession(true);
     }
 
-    private void fetchSnapshot(long currentGeneration) {
-        if (!isCurrent(currentGeneration)) return;
+    private void endSession(boolean reset) {
+        if (!SwingUtilities.isEventDispatchThread()) {
+            try {
+                SwingUtilities.invokeAndWait(() -> endSession(reset));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                logger.warn("Interrupted while closing the Thread Viewer session", e);
+            } catch (InvocationTargetException e) {
+                throw new IllegalStateException("Could not close the Thread Viewer session", e.getCause());
+            }
+            return;
+        }
+
+        Control closing = control;
+        MonitoringRun target = switch (closing.phase()) {
+            case LOOKING_UP -> closing.previous().target();
+            case ACTIVATING -> closing.dispatch().compareAndSet(ActivationDispatch.QUEUED, ActivationDispatch.CANCELED)
+                    ? closing.previous().target() : closing.target();
+            default -> closing.target();
+        };
+        setControl(new Control(Phase.IDLE, null, null));
+        stopLocalPolling();
+        MonitoringState state = target == null ? null : retireBeforeSessionEnds(target);
+        if (reset) {
+            clearSessionDisplay();
+        } else if (target != null && (state == null || state.getRunId().equals(target.id()))) {
+            statusLabel.setText("The engine did not confirm the monitoring stop.");
+        } else {
+            showStopped(state != null && state.isActive());
+        }
+    }
+
+    private MonitoringState retireBeforeSessionEnds(MonitoringRun target) {
+        // The host revokes the session after the hook returns. Stop can retire
+        // the ID while the activation request or its reply is still in flight.
+        var stop = new FutureTask<>(() -> requireState(target.servlet().deactivateRun(target.id())));
+        Thread worker = new Thread(stop, "plugin-ThreadViewer-session-stop");
+        worker.setDaemon(true);
+        worker.start();
         try {
-            ThreadSnapshot snapshot = api.fetchSnapshot();
-            if (snapshot == null) throw new IOException("The server returned an empty thread snapshot.");
+            return stop.get(SESSION_STOP_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            logger.warn("Interrupted while waiting for the Thread Viewer session stop", e);
+        } catch (ExecutionException | TimeoutException e) {
+            logger.warn("Engine did not confirm the Thread Viewer session stop for run {}", target.id(), e);
+        } finally {
+            stop.cancel(true);
+        }
+        return null;
+    }
+
+    private void clearSessionDisplay() {
+        lastSnapshot.set(null);
+        memoryHistory.reset();
+        heapLabel.setText("JVM heap —");
+        heapTrend.setSamples(memoryHistory.heapSamples());
+        tableModel.setThreads(List.of(), Map.of());
+        channelCombo.setSelectedIndex(0);
+        updateChannelFilter(new ThreadSnapshot());
+        clearFilters();
+        deadlockLabel.setText("");
+        statusLabel.setText("Monitoring stopped.");
+        exportBtn.setEnabled(false);
+        stackArea.setText("Select a thread to view its stack trace.");
+    }
+
+    private void fetchSnapshot(Control active) {
+        if (control != active) return;
+        MonitoringRun target = active.target();
+        try {
+            MonitoringSnapshot capture = target.servlet().getRunSnapshot(target.id());
+            MonitoringState state = requireState(capture == null ? null : capture.getState());
+            boolean sameRun = state.isActiveRun(target.id());
+            if (sameRun && capture.getSnapshot() == null) {
+                throw new IOException("The server returned an empty thread snapshot.");
+            }
             SwingUtilities.invokeLater(() -> {
-                if (isCurrent(currentGeneration)) updateUI(snapshot);
+                if (control != active) return;
+                if (sameRun) {
+                    updateUI(capture.getSnapshot());
+                } else {
+                    setControl(new Control(Phase.IDLE, null, null));
+                    stopLocalPolling();
+                    showStopped(state.isActive());
+                }
             });
         } catch (Exception e) {
             logger.warn("Error fetching thread snapshot: {}", e.getMessage());
             SwingUtilities.invokeLater(() -> {
-                if (isCurrent(currentGeneration)) statusLabel.setText("Error: " + e.getMessage());
+                if (control == active) statusLabel.setText("Error: " + e.getMessage());
             });
         }
     }
 
     // ── UI updates ───────────────────────────────────────────
 
+    private void showUnconfirmed(Phase phase, MonitoringRun target) {
+        setControl(new Control(phase, target, null));
+        setLastMemoryCaptureVisible(true);
+        statusLabel.setText(phase == Phase.START_UNCONFIRMED
+                ? "The engine has not confirmed the start. Start again or stop this run."
+                : "Local polling stopped. The engine has not confirmed the stop.");
+    }
+
+    private void finishMonitoring(boolean replaced) {
+        setControl(new Control(Phase.IDLE, null, null));
+        setLastMemoryCaptureVisible(true);
+        showStopped(replaced);
+    }
+
+    private void showStopped(boolean replaced) {
+        if (replaced) {
+            statusLabel.setText("Local polling stopped. A newer monitoring run is active on the engine.");
+            return;
+        }
+        ThreadSnapshot snapshot = lastSnapshot.get();
+        statusLabel.setText(snapshot == null ? "Monitoring stopped." :
+                String.format("Monitoring stopped. (Last snapshot: %d threads)", snapshot.getTotalThreadCount()));
+    }
+
+    private void setLastMemoryCaptureVisible(boolean visible) {
+        ThreadSnapshot snapshot = lastSnapshot.get();
+        heapLabel.setText(visible && snapshot != null ? ThreadPresentation.heapSummary(snapshot) : "JVM heap —");
+        heapTrend.setSamplesVisible(visible);
+        tableModel.setAllocationRatesVisible(visible);
+    }
+
     private void updateUI(ThreadSnapshot snapshot) {
         Long selectedId = selectedThreadId();
         lastSnapshot.set(snapshot);
+        Map<Long, Double> allocationRates = memoryHistory.update(snapshot);
+        heapLabel.setText(ThreadPresentation.heapSummary(snapshot));
+        heapTrend.setSamples(memoryHistory.heapSamples());
         updatingThreads = true;
         try {
-            tableModel.setThreads(snapshot.getThreads());
+            tableModel.setThreads(snapshot.getThreads(), allocationRates);
             updateChannelFilter(snapshot);
             applyFilters();
             restoreThreadSelection(selectedId);
@@ -607,19 +873,20 @@ public class ThreadViewerPanel extends JPanel {
     }
 
     private void onRefresh(ActionEvent e) {
-        ScheduledExecutorService sched = schedulerRef.get();
-        long currentGeneration = generation.get();
-        if (monitoring.get() && sched != null && !sched.isShutdown()
-                && refreshPendingGeneration.compareAndSet(-1, currentGeneration)) {
-            try {
-                sched.execute(() -> {
-                    try { fetchSnapshot(currentGeneration); }
-                    finally { refreshPendingGeneration.compareAndSet(currentGeneration, -1); }
-                });
-            } catch (java.util.concurrent.RejectedExecutionException ignored) {
-                refreshPendingGeneration.compareAndSet(currentGeneration, -1);
-            }
-        }
+        ScheduledExecutorService sched = scheduler;
+        Control active = control;
+        if (active.phase() != Phase.ACTIVE || sched == null || refreshPending) return;
+        refreshPending = true;
+        stopPolling();
+        sched.execute(() -> {
+            fetchSnapshot(active);
+            SwingUtilities.invokeLater(() -> {
+                if (control == active) {
+                    refreshPending = false;
+                    schedulePolls(sched, active, POLL_INTERVAL_SECONDS);
+                }
+            });
+        });
     }
 
     // ── Export ────────────────────────────────────────────────
@@ -666,11 +933,22 @@ public class ThreadViewerPanel extends JPanel {
     // ── Table model ──────────────────────────────────────────
 
     private static class ThreadTableModel extends AbstractTableModel {
-        private List<ThreadInfo> threads = new ArrayList<>();
+        private List<ThreadInfo> threads = List.of();
+        private Map<Long, Double> allocationRates = Map.of();
+        private boolean allocationRatesVisible = true;
 
-        void setThreads(List<ThreadInfo> data) {
-            this.threads = (data != null) ? data : new ArrayList<>();
+        void setThreads(List<ThreadInfo> data, Map<Long, Double> allocationRates) {
+            this.threads = data != null ? data : List.of();
+            this.allocationRates = allocationRates;
+            allocationRatesVisible = true;
             fireTableDataChanged();
+        }
+
+        void setAllocationRatesVisible(boolean visible) {
+            if (allocationRatesVisible != visible) {
+                allocationRatesVisible = visible;
+                if (!allocationRates.isEmpty()) fireTableRowsUpdated(0, threads.size() - 1);
+            }
         }
 
         ThreadInfo getThreadAt(int row) {
@@ -683,7 +961,11 @@ public class ThreadViewerPanel extends JPanel {
         @Override public String getColumnName(int col) { return COLUMN_NAMES[col]; }
 
         @Override public Class<?> getColumnClass(int col) {
-            return switch (col) { case 2, 4, 5 -> Long.class; default -> String.class; };
+            return switch (col) {
+                case ALLOCATION_COLUMN -> Double.class;
+                case CPU_COLUMN, 5, 6 -> Long.class;
+                default -> String.class;
+            };
         }
 
         @Override public Object getValueAt(int row, int col) {
@@ -692,14 +974,16 @@ public class ThreadViewerPanel extends JPanel {
             return switch (col) {
                 case 0 -> ti.getName();
                 case 1 -> ti.getState();
-                case 2 -> ti.getCpuTimeNanos() >= 0 ? ti.getCpuTimeNanos() / 1_000_000 : null;
-                case 3 -> ti.getCategory();
-                case 4 -> ti.getBlockedCount();
-                case 5 -> ti.getWaitedCount();
-                case 6 -> ti.getChannelName() != null ? ti.getChannelName() : "";
-                case 7 -> ti.getConnectorName() != null ? ti.getConnectorName() : "";
-                case 8 -> ti.getRole() != null ? ti.getRole() : "";
-                case 9 -> ThreadPresentation.associationLabel(ti.getAssociationKind());
+                case CPU_COLUMN -> ti.getCpuTimeNanos() >= 0 ? ti.getCpuTimeNanos() / 1_000_000 : null;
+                case ALLOCATION_COLUMN -> allocationRatesVisible
+                        ? allocationRates.getOrDefault(ti.getThreadId(), Double.NaN) : Double.NaN;
+                case 4 -> ti.getCategory();
+                case 5 -> ti.getBlockedCount();
+                case 6 -> ti.getWaitedCount();
+                case 7 -> ti.getChannelName() != null ? ti.getChannelName() : "";
+                case 8 -> ti.getConnectorName() != null ? ti.getConnectorName() : "";
+                case 9 -> ti.getRole() != null ? ti.getRole() : "";
+                case 10 -> ThreadPresentation.associationLabel(ti.getAssociationKind());
                 default -> "";
             };
         }

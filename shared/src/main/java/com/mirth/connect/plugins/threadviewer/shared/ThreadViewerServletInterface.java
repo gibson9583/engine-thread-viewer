@@ -4,6 +4,7 @@ import javax.ws.rs.Consumes;
 import javax.ws.rs.GET;
 import javax.ws.rs.POST;
 import javax.ws.rs.Path;
+import javax.ws.rs.PathParam;
 import javax.ws.rs.Produces;
 import javax.ws.rs.core.MediaType;
 
@@ -65,4 +66,32 @@ public interface ThreadViewerServletInterface extends BaseServletInterface {
     @MirthOperation(name = "isMonitoringActive", display = "Check Monitoring Status",
             permission = PERMISSION_VIEW, type = ExecuteType.ASYNC, auditable = false)
     public boolean isActive() throws ClientException;
+
+    @GET
+    @Path("/monitoring")
+    @ApiOperation("Returns the current monitoring state and run ID.")
+    @MirthOperation(name = "getThreadMonitoringState", display = "Get Thread Monitoring State",
+            permission = PERMISSION_VIEW, type = ExecuteType.ASYNC, auditable = false)
+    public MonitoringState getMonitoringState() throws ClientException;
+
+    @GET
+    @Path("/monitoring/{runId}/threads")
+    @ApiOperation("Returns the current state and a memory-enriched thread snapshot if the requested run is still active.")
+    @MirthOperation(name = "getThreadMonitoringSnapshot", display = "Get Thread Monitoring Run Snapshot",
+            permission = PERMISSION_VIEW, type = ExecuteType.ASYNC, auditable = false)
+    public MonitoringSnapshot getRunSnapshot(@PathParam("runId") String runId) throws ClientException;
+
+    @POST
+    @Path("/monitoring/{runId}/activate")
+    @ApiOperation("Starts monitoring if the supplied run is still current.")
+    @MirthOperation(name = "activateThreadMonitoringRun", display = "Start Thread Monitoring Run",
+            permission = PERMISSION_VIEW, type = ExecuteType.ASYNC)
+    public MonitoringState activateRun(@PathParam("runId") String runId) throws ClientException;
+
+    @POST
+    @Path("/monitoring/{runId}/deactivate")
+    @ApiOperation("Stops the specified monitoring run and returns the current state.")
+    @MirthOperation(name = "deactivateThreadMonitoringRun", display = "Stop Thread Monitoring Run",
+            permission = PERMISSION_VIEW, type = ExecuteType.ASYNC)
+    public MonitoringState deactivateRun(@PathParam("runId") String runId) throws ClientException;
 }

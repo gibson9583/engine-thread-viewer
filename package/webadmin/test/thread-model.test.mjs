@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { decodeSnapshot as normalizeSnapshot, channelOptions, categoryOptions, filterThreads,
-    detailText } from '../web/thread-model.js';
+import { decodeSnapshot as normalizeSnapshot, preserveAllocationCounters, channelOptions, categoryOptions, filterThreads,
+    detailText, addAllocationRates, appendHeapSample } from '../web/thread-model.js';
 
 import { asList } from './wire-fixture.mjs';
 
@@ -99,4 +99,93 @@ test('copied details preserve attribution, deployed/saved mismatch and unavailab
     assert.match(text, /Saved channel name: Saved rename \(differs from captured channel name\)/);
     assert.match(text, /Resolution: matched/);
     assert.match(text, /Match reason: Deployed channel and connector metadata match/);
+});
+
+const MiB = 1024 ** 2;
+
+function memorySample(uptime, threads = [thread({ allocatedBytes: 0 })], jvmStart = 1000) {
+    return normalizeSnapshot({ threads, jvmStartTimeMillis: jvmStart, sampleUptimeMillis: uptime,
+        heapUsedBytes: String(12 * MiB), heapCommittedBytes: 16 * MiB, heapMaxBytes: -1 }, asList);
+}
+
+test('decodes optional counters without replacing missing quantities or genuine zeroes', () => {
+    const legacy = snapshot();
+    assert.equal(legacy.heapUsedBytes, null);
+    assert.equal(legacy.sampleUptimeMillis, null);
+    assert.equal(legacy.threads[0].allocatedBytes, null);
+    const sample = memorySample(0, [thread({ allocatedBytes: '0' }), thread({ allocatedBytes: Number.MAX_SAFE_INTEGER + 1 })]);
+    assert.equal(sample.heapUsedBytes, 12 * MiB);
+    assert.equal(sample.heapCommittedBytes, 16 * MiB);
+    assert.equal(sample.heapMaxBytes, null);
+    assert.equal(sample.sampleUptimeMillis, 0);
+    assert.equal(sample.threads[0].allocatedBytes, 0n);
+    assert.equal(sample.threads[1].allocatedBytes, null);
+});
+
+test('preserves long counter literals without changing quoted content or unrelated numbers', () => {
+    const nearMax = '9223372036854775806';
+    const stack = '{"allocatedBytes":9223372036854775806}, "allocatedBytes":9223372036854775807';
+    const raw = `{ "allocatedBytes" : ${nearMax} , "frames":${JSON.stringify(stack)}, "other":1000000000000000 }`;
+    const parsed = JSON.parse(preserveAllocationCounters(raw));
+    assert.equal(parsed.allocatedBytes, nearMax);
+    assert.equal(parsed.frames, stack);
+    assert.equal(parsed.other, 1000000000000000);
+    for (const body of ['{"allocatedBytes":0}', '{"allocatedBytes":"9223372036854775806"}',
+        '{"allocatedBytes":-1000000000000000}', '{"allocatedBytes":1000000000000000.5}',
+        '<name>{"allocatedBytes":9223372036854775806}</name>']) {
+        assert.equal(preserveAllocationCounters(body), body);
+    }
+});
+
+test('preserves one-byte allocation deltas across the safe-number boundary and near Long.MAX_VALUE', () => {
+    for (const [earlier, later] of [[Number.MAX_SAFE_INTEGER, '9007199254740992'],
+        ['9223372036854775806', '9223372036854775807']]) {
+        const before = memorySample(1000, [thread({ allocatedBytes: earlier })]);
+        const after = memorySample(2000, [thread({ allocatedBytes: later })]);
+        addAllocationRates(after, before);
+        assert.equal(after.threads[0].allocatedMBPerSecond, 0.000001);
+    }
+    const invalid = memorySample(1000, [thread({ allocatedBytes: '9223372036854775808' })]);
+    assert.equal(invalid.threads[0].allocatedBytes, null);
+});
+
+test('calculates allocation from actual JVM elapsed time and keeps unavailable rates distinct', () => {
+    const before = memorySample(2500, [thread({ allocatedBytes: 5 * MiB }), thread({ threadId: 91, allocatedBytes: 1 }),
+        thread({ threadId: 92, allocatedBytes: 7 }), thread({ threadId: 93 })]);
+    const after = memorySample(10500, [thread({ name: 'Reassigned worker', allocatedBytes: 25 * MiB }),
+        thread({ threadId: 91, allocatedBytes: 1 }), thread({ threadId: 92, allocatedBytes: 5 }),
+        thread({ threadId: 93, allocatedBytes: 20 }), thread({ threadId: 94, allocatedBytes: 100 })]);
+    addAllocationRates(after, before);
+    assert.deepEqual(after.threads.map(t => t.allocatedMBPerSecond), [2.62144, 0, null, null, null]);
+
+    for (const next of [memorySample(10500), memorySample(500), memorySample(null), memorySample(12000, undefined, 2000)]) {
+        addAllocationRates(next, after);
+        assert.equal(next.threads[0].allocatedMBPerSecond, null);
+    }
+    const absent = memorySample(11000, []);
+    const returned = memorySample(11500, [thread({ allocatedBytes: 26 * MiB })]);
+    addAllocationRates(returned, absent);
+    assert.equal(returned.threads[0].allocatedMBPerSecond, null);
+});
+
+test('heap history keeps the last five minutes and at most 60 samples, as Swing does', () => {
+    let history = [];
+    for (let index = 0; index < 70; index++) history = appendHeapSample(history, memorySample(index * 5000));
+    assert.equal(history.length, 60);
+    assert.equal(history[0].sampleUptimeMillis, 50000);
+    assert.equal(history.at(-1).sampleUptimeMillis, 345000);
+
+    history = appendHeapSample(history, { ...memorySample(345000), heapUsedBytes: MiB });
+    assert.equal(history.length, 60);
+    assert.equal(history.at(-1).heapUsedBytes, MiB);
+    history = appendHeapSample(history, memorySample(645000));
+    assert.deepEqual(history.map(point => point.sampleUptimeMillis), [345000, 645000]);
+    history = appendHeapSample(history, memorySample(5000, undefined, 2000));
+    assert.equal(history[0].jvmStartTimeMillis, 2000);
+    assert.equal(history.length, 1);
+
+    let refreshed = [];
+    for (let index = 0; index < 100; index++) refreshed = appendHeapSample(refreshed, memorySample(index * 1000));
+    assert.equal(refreshed.length, 60);
+    assert.equal(refreshed[0].sampleUptimeMillis, 40000);
 });

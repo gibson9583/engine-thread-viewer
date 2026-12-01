@@ -44,7 +44,8 @@ public class ThreadViewerServerPlugin implements ServicePlugin {
                 ThreadViewerServletInterface.PERMISSION_VIEW,
                 "View active JVM threads and stack traces",
                 new String[] { "activateMonitoring", "deactivateMonitoring",
-                        "getThreadSnapshot", "isMonitoringActive" },
+                        "getThreadSnapshot", "isMonitoringActive", "getThreadMonitoringState",
+                        "activateThreadMonitoringRun", "deactivateThreadMonitoringRun", "getThreadMonitoringSnapshot" },
                 new String[] { "doShowThreadViewer" })
         };
     }

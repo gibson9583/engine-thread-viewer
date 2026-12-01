@@ -38,14 +38,13 @@ public class ThreadViewerClientPlugin extends DashboardTabPlugin {
     @Override
     public void stop() {
         if (panel != null) {
-            panel.deactivateMonitoring();
+            panel.stopForSessionEnd();
         }
     }
 
     @Override
     public void reset() {
         if (panel != null) {
-            panel.deactivateMonitoring();
             panel.reset();
         }
     }
