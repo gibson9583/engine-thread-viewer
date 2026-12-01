@@ -14,13 +14,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.UUID;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import com.mirth.connect.server.controllers.ChannelController;
 import com.mirth.connect.server.controllers.ControllerFactory;
+import com.mirth.connect.plugins.threadviewer.shared.MonitoringState;
 import com.mirth.connect.plugins.threadviewer.shared.ThreadChannelResolver;
 import com.mirth.connect.plugins.threadviewer.shared.ThreadInfo;
 import com.mirth.connect.plugins.threadviewer.shared.ThreadSnapshot;
@@ -36,9 +37,9 @@ public class ThreadSnapshotService {
     private static final int DEFAULT_PRIORITY = 5;
     private static final String AQS_CLASS = "AbstractQueuedSynchronizer";
 
-    private final AtomicBoolean active = new AtomicBoolean(false);
+    private volatile MonitoringState monitoring = new MonitoringState(UUID.randomUUID().toString(), false);
 
-    public boolean activate() {
+    public synchronized boolean activate() {
         ThreadMXBean bean = ManagementFactory.getThreadMXBean();
 
         if (bean.isThreadCpuTimeSupported() && !bean.isThreadCpuTimeEnabled()) {
@@ -49,29 +50,44 @@ public class ThreadSnapshotService {
             bean.setThreadContentionMonitoringEnabled(true);
         }
 
-        active.set(true);
+        monitoring = new MonitoringState(monitoring.getRunId(), true);
         return true;
     }
 
-    public void deactivate() {
-        active.set(false);
-
+    public synchronized void deactivate() {
         ThreadMXBean bean = ManagementFactory.getThreadMXBean();
         if (bean.isThreadContentionMonitoringSupported()
                 && bean.isThreadContentionMonitoringEnabled()) {
             bean.setThreadContentionMonitoringEnabled(false);
         }
+        // Retire even an inactive run so a delayed Start cannot undo its Stop.
+        monitoring = new MonitoringState(UUID.randomUUID().toString(), false);
     }
 
     public boolean isActive() {
-        return active.get();
+        return monitoring.isActive();
+    }
+
+    public MonitoringState getMonitoringState() {
+        return monitoring;
+    }
+
+    public synchronized MonitoringState setMonitoring(String expectedRun, boolean enable) {
+        if (monitoring.getRunId().equals(expectedRun)) {
+            if (enable) {
+                activate();
+            } else {
+                deactivate();
+            }
+        }
+        return monitoring;
     }
 
     /**
      * Capture a full thread snapshot. Returns null if not active.
      */
     public ThreadSnapshot capture() {
-        if (!active.get()) {
+        if (!isActive()) {
             return null;
         }
 

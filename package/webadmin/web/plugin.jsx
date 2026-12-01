@@ -6,10 +6,9 @@
  * dashboard tab and talks to the engine plugin's REST servlet
  * (ThreadViewerServletInterface, @Path("/extensions/threadviewer")):
  *
- *   POST /activate    — enable CPU time + contention tracking, returns boolean
- *   POST /deactivate  — disable monitoring
+ *   GET  /monitoring  — active flag and the ID to use for the next control
+ *   POST /monitoring/{runId}/activate or /deactivate — change that run
  *   GET  /threads     — ThreadSnapshot (all JVM threads)
- *   GET  /active      — whether monitoring is currently active, returns boolean
  *
  * ThreadSnapshot fields: timestamp, totalThreadCount, daemonThreadCount,
  * peakThreadCount, deadlockDetected, threads (List<ThreadInfo>),
@@ -32,7 +31,7 @@
  * The monitoring session (active flag, poll loop, last snapshot, filters)
  * lives at MODULE scope, not in component state: a dashboard tab re-mounts
  * whenever the dashboard selection changes, and monitoring must survive that.
- * On first mount the tab also resyncs with GET /active, so a monitoring
+ * On first mount the tab also resyncs with GET /monitoring, so a monitoring
  * session left running (or started in another browser tab) is picked up.
  */
 
@@ -73,7 +72,8 @@ const store = {
     monitoring: false,
     starting: false,
     deactivating: null,
-    stopUnconfirmed: false,
+    runId: null,
+    controlStatus: null,
     snapshot: null,        // last normalized snapshot — retained after Stop
     allocationBaseline: null,
     heapHistory: [],
@@ -232,19 +232,26 @@ function syncSamplingSettings() {
         return store.samplingLookup;
     }
     const names = Object.keys(SAMPLING_FIELDS);
-    // Recover the login's staged edits even if the engine is still offline.
-    const restore = (name, record) => {
-        if (!record || store.samplingKey || store.samplingReservations[name] || activeSamplingSession() !== session) return;
-        const staged = latestRecord(store.samplingEdits[name], record);
-        if (store.samplingEdits[name] === staged) return;
-        store.samplingEdits[name] = staged;
-        applySamplingSettings({ ...store.sampling, [name]: staged.value });
-    };
+    // Preview verified preferences while the ID is in flight. Only staged
+    // edits may be promoted when the fresh ID arrives.
     const stagedReads = names.map(name => {
-        restore(name, localSamplingRecord(session.pendingKey, name));
-        return overflowSamplingRecord(session.pendingKey, name).then(record => {
-            restore(name, record);
-            return record;
+        const pendingLocal = localSamplingRecord(session.pendingKey, name);
+        const savedLocal = localSamplingRecord(session.verifiedKey, name);
+        const restore = (pending, saved) => {
+            if (store.samplingKey || store.samplingReservations[name] || activeSamplingSession() !== session) return;
+            const edit = latestRecord(store.samplingEdits[name], pendingLocal, pending);
+            const visible = latestRecord(edit, savedLocal, saved);
+            const editChanged = edit && store.samplingEdits[name] !== edit;
+            if (!visible || (!editChanged && store.sampling[name] === visible.value)) return;
+            if (edit) store.samplingEdits[name] = edit;
+            applySamplingSettings({ ...store.sampling, [name]: visible.value });
+        };
+        restore(null, null);
+        return Promise.all([
+            overflowSamplingRecord(session.pendingKey, name), overflowSamplingRecord(session.verifiedKey, name)
+        ]).then(([pending, saved]) => {
+            restore(pending, saved);
+            return pending;
         });
     });
     const lookup = Promise.resolve()
@@ -353,7 +360,8 @@ function invalidateSampleRequests() {
 function resetSession() {
     invalidateSampleRequests();
     store.deactivating = null;
-    store.stopUnconfirmed = false;
+    store.runId = null;
+    store.controlStatus = null;
     store.monitoring = false;
     store.starting = false;
     store.synced = false;
@@ -424,6 +432,17 @@ async function fetchSnapshot() {
     }
 }
 
+function monitoringState(raw) {
+    if (!raw?.runId || typeof raw.runId !== 'string' || ![true, false, 'true', 'false'].includes(raw.active)) {
+        throw new Error('The engine returned an invalid monitoring state.');
+    }
+    return { runId: raw.runId, active: asBool(raw.active) };
+}
+
+const readMonitoringState = () => api.get(EXT + '/monitoring').then(monitoringState);
+const changeRun = (runId, command) =>
+    api.post(EXT + '/monitoring/' + encodeURIComponent(runId) + '/' + command).then(monitoringState);
+
 async function startMonitoring() {
     if (store.monitoring || store.starting) return;
     const generation = invalidateSampleRequests();
@@ -434,18 +453,42 @@ async function startMonitoring() {
             await store.deactivating;
             if (generation !== store.samplingGeneration) return;
         }
-        await api.post(EXT + '/activate');
+        let state = await readMonitoringState();
         if (generation !== store.samplingGeneration) return;
+        if (store.controlStatus === 'stopUnconfirmed' && state.runId === store.runId) {
+            // Retire the target of the outstanding Stop before restarting.
+            state = await changeRun(state.runId, 'deactivate');
+            if (generation !== store.samplingGeneration) return;
+        }
+        store.runId = state.runId;
+        if (!state.active) {
+            store.controlStatus = 'startUnconfirmed';
+            try {
+                state = await changeRun(store.runId, 'activate');
+            } catch (failure) {
+                if (generation !== store.samplingGeneration) return;
+                state = await readMonitoringState();
+                // A request that timed out can still arrive after this read.
+                if (state.runId === store.runId && !state.active) throw failure;
+            }
+        }
+        if (generation !== store.samplingGeneration) return;
+        if (state.runId !== store.runId) {
+            store.runId = null;
+            store.controlStatus = state.active ? 'superseded' : 'ended';
+            return;
+        }
+        if (!state.active) throw new Error('The engine did not confirm activation.');
         store.monitoring = true;
-        store.stopUnconfirmed = false;
+        store.controlStatus = null;
         store.error = null;
         store.notInstalledStatus = null;
         fetchSnapshot();
     } catch (e) {
         if (generation !== store.samplingGeneration) return;
-        if (notInstalled(e)) {
+        if (notInstalled(e) && !store.runId) {
             store.notInstalledStatus = e.status;
-        } else {
+        } else if (store.controlStatus !== 'startUnconfirmed') {
             toast('Failed to activate thread monitoring: ' + e.message, 'error');
         }
     } finally {
@@ -457,18 +500,19 @@ async function startMonitoring() {
 }
 
 function stopMonitoring() {
-    if (store.deactivating || store.starting || (!store.monitoring && !store.stopUnconfirmed)) return;
+    if (!store.runId || store.deactivating || store.starting) return;
     store.monitoring = false;
     invalidateSampleRequests();
     // A new Start must reach the engine after this Stop. Keep the retained
     // snapshot available while the request is in flight.
-    const finish = unconfirmed => {
+    const finish = state => {
         if (store.deactivating !== stopping) return;
         store.deactivating = null;
-        store.stopUnconfirmed = unconfirmed;
+        if (state) store.runId = null;
+        store.controlStatus = !state ? 'stopUnconfirmed' : state.active ? 'superseded' : null;
         emit();
     };
-    const stopping = api.post(EXT + '/deactivate').then(() => finish(false), () => finish(true));
+    const stopping = changeRun(store.runId, 'deactivate').then(finish, () => finish(null));
     store.deactivating = stopping;
     emit();
 }
@@ -480,8 +524,9 @@ async function syncWithServer() {
     store.synced = true;
     const generation = store.samplingGeneration;
     try {
-        const active = asBool(await api.get(EXT + '/active'));
-        if (active && generation === store.samplingGeneration) {
+        const state = await readMonitoringState();
+        if (state.active && generation === store.samplingGeneration) {
+            store.runId = state.runId;
             store.monitoring = true;
             fetchSnapshot();
         }
@@ -958,6 +1003,7 @@ function ThreadViewerTab() {
         [heapHistory, sampling.historyMinutes]);
     const saveStates = Object.values(store.samplingSaveState);
     const controlGeneration = store.samplingGeneration;
+    const unresolvedRun = !!store.runId && !monitoring && !starting && !store.deactivating;
     const awaitingEngine = !store.samplingSession?.verifiedKey &&
         (Object.keys(store.samplingEdits).length > 0 || Object.keys(store.samplingReservations).length > 0);
     const settingsControl = (
@@ -999,8 +1045,13 @@ function ThreadViewerTab() {
         status = 'Starting monitoring…';
     } else if (store.deactivating) {
         status = 'Stopping monitoring on the engine…';
-    } else if (store.stopUnconfirmed) {
-        status = 'Local polling stopped. The engine has not confirmed the stop.';
+    } else if (store.controlStatus) {
+        status = {
+            startUnconfirmed: 'The engine has not confirmed the start. Start again or stop this run.',
+            stopUnconfirmed: 'Local polling stopped. The engine has not confirmed the stop.',
+            superseded: 'Local polling stopped. A newer monitoring run is active on the engine.',
+            ended: 'This monitoring run ended before capture started.'
+        }[store.controlStatus];
     } else if (monitoring) {
         status = snapshot
             ? `Threads: ${snapshot.totalThreadCount}  |  Daemon: ${snapshot.daemonThreadCount}  |  Peak: ${snapshot.peakThreadCount}`
@@ -1014,8 +1065,8 @@ function ThreadViewerTab() {
 
     let emptyText = null;
     if (notInstalledStatus !== null) {
-        emptyText = `The Thread Viewer engine plugin is not installed on this engine (${EXT} answered ${notInstalledStatus}). `
-            + 'Install the thread-viewer extension and restart the engine.';
+        emptyText = `Thread Viewer is unavailable on this engine (HTTP ${notInstalledStatus}). `
+            + 'Check that matching Thread Viewer components are installed and reconnect.';
     } else if (!snapshot) {
         emptyText = monitoring
             ? (error ? `Thread snapshot unavailable: ${error}` : 'Waiting for the first thread snapshot…')
@@ -1086,11 +1137,11 @@ function ThreadViewerTab() {
                 {snapshot && snapshot.deadlockDetected && (
                     <span role="alert" className="text-err font-bold">DEADLOCK DETECTED</span>
                 )}
-                <span role="status" className={'thread-viewer-status ' + ((error && monitoring) || store.stopUnconfirmed ? 'text-err' : 'text-text-faint')}>{status}</span>
-                {store.stopUnconfirmed && !starting && !store.deactivating &&
+                <span role="status" className={'thread-viewer-status ' + ((error && monitoring) || unresolvedRun ? 'text-err' : 'text-text-faint')}>{status}</span>
+                {unresolvedRun &&
                     <button type="button" className="btn btn-sm" onClick={() => {
-                        if (store.stopUnconfirmed && store.samplingGeneration === controlGeneration) stopMonitoring();
-                    }}>Retry stop</button>}
+                        if (store.samplingGeneration === controlGeneration) stopMonitoring();
+                    }}>{store.controlStatus === 'startUnconfirmed' ? 'Stop this run' : 'Retry stop'}</button>}
             </div>
 
             <HeapMemory snapshot={snapshot} history={visibleHeapHistory} settingsControl={settingsControl}

@@ -346,10 +346,17 @@ test('a failed read retains the sample, and rates resume using elapsed time betw
     assert.equal(f.store.error, null);
 });
 
+const monitoringPath = '/extensions/threadviewer/monitoring';
+const inactiveRun = { runId: 'next', active: false };
+const withInactiveRun = capture => async (path, ...args) =>
+    path === monitoringPath ? inactiveRun : capture(path, ...args);
+const confirmControl = async path => path.endsWith('/activate') ? { ...inactiveRun, active: true } : inactiveRun;
+
 test('stopped rates remain visible and earlier requests cannot mutate a new or reset session', async () => {
     const f = fixture();
     f.store.monitoring = true;
-    f.api.post = async () => true;
+    f.store.runId = 'old';
+    f.api.post = confirmControl;
     f.api.get = async () => wireSample(1000, 10 * MB);
     await f.fetchSnapshot();
     f.api.get = async () => wireSample(3000, 20 * MB);
@@ -363,7 +370,7 @@ test('stopped rates remain visible and earlier requests cannot mutate a new or r
     assert.equal(f.store.heapHistory.length, 2);
 
     let finishNew;
-    f.api.get = () => new Promise(resolve => { finishNew = resolve; });
+    f.api.get = withInactiveRun(() => new Promise(resolve => { finishNew = resolve; }));
     await f.startMonitoring();
     assert.match(textContent(collect(f.ThreadRow({ t: f.store.snapshot.threads[0] }), n => n.type === 'td')[3]), /—/);
     finishNew(wireSample(4500, 35 * MB));
@@ -389,8 +396,9 @@ test('stopped rates remain visible and earlier requests cannot mutate a new or r
 
 test('an interrupted restart retains the chart until the first successful replacement capture', async () => {
     const f = fixture();
-    f.api.post = async () => true;
+    f.api.post = confirmControl;
     f.store.monitoring = true;
+    f.store.runId = 'old';
     f.api.get = async () => wireSample(1000, 10 * MB);
     await f.fetchSnapshot();
     f.api.get = async () => wireSample(2000, 20 * MB);
@@ -400,7 +408,7 @@ test('an interrupted restart retains the chart until the first successful replac
     const snapshot = f.store.snapshot;
     assert.equal(history.length, 2);
 
-    f.api.get = async () => { throw new Error('Engine temporarily unavailable'); };
+    f.api.get = withInactiveRun(async () => { throw new Error('Engine temporarily unavailable'); });
     await f.startMonitoring();
     await new Promise(setImmediate);
     assert.match(f.store.error, /temporarily unavailable/);
@@ -414,7 +422,7 @@ test('an interrupted restart retains the chart until the first successful replac
     assert.equal(f.store.heapHistory, history);
     assert.equal(f.store.snapshot, snapshot);
 
-    f.api.get = async () => wireSample(4000, 40 * MB);
+    f.api.get = withInactiveRun(async () => wireSample(4000, 40 * MB));
     await f.startMonitoring();
     await new Promise(setImmediate);
     assert.deepEqual([...f.store.heapHistory].map(point => point.sampleUptimeMillis), [4000]);
@@ -425,20 +433,21 @@ test('restart waits for an outstanding stop and drops a queued start after sign-
     for (const outcome of ['success', 'failure', 'sign-out']) {
         const f = fixture();
         f.store.monitoring = true;
+        f.store.runId = 'old';
         const calls = [];
         let finishStop;
         f.api.post = path => {
             calls.push(path);
             if (path.endsWith('/deactivate')) return new Promise((resolve, reject) => {
-                finishStop = () => outcome === 'failure' ? reject(new Error('Disconnected')) : resolve();
+                finishStop = () => outcome === 'failure' ? reject(new Error('Disconnected')) : resolve(inactiveRun);
             });
-            return Promise.resolve(true);
+            return confirmControl(path);
         };
-        f.api.get = async () => wireSample(1000, MB);
+        f.api.get = withInactiveRun(async () => wireSample(1000, MB));
         f.stopMonitoring();
         const restart = f.startMonitoring();
         await f.startMonitoring();
-        assert.deepEqual(calls, ['/extensions/threadviewer/deactivate']);
+        assert.deepEqual(calls, [monitoringPath + '/old/deactivate']);
         if (outcome === 'sign-out') f.resetSession();
         finishStop();
         await restart;
@@ -450,11 +459,15 @@ test('restart waits for an outstanding stop and drops a queued start after sign-
 test('an interrupted stop retains the snapshot and offers an idempotent retry', async () => {
     const f = fixture();
     f.store.monitoring = true;
-    f.api.get = async () => wireSample(1000, MB);
+    f.store.runId = 'old';
+    f.api.get = withInactiveRun(async () => wireSample(1000, MB));
     await f.fetchSnapshot();
     const snapshot = f.store.snapshot;
     let attempts = 0;
-    f.api.post = async () => { if (++attempts === 1) throw new Error('Connection lost'); };
+    f.api.post = async path => {
+        if (++attempts === 1) throw new Error('Connection lost');
+        return confirmControl(path);
+    };
     f.stopMonitoring();
     assert.match(textContent(f.ThreadViewerTab()), /Stopping monitoring on the engine/);
     await f.store.deactivating;
@@ -471,6 +484,77 @@ test('an interrupted stop retains the snapshot and offers an idempotent retry', 
     assert.doesNotMatch(textContent(f.ThreadViewerTab()), /Retry stop/);
     await f.startMonitoring();
     retry.props.onClick();
+    assert.equal(f.store.monitoring, true);
+});
+
+test('a lost Start reply resumes the acknowledged run or leaves a scoped stop available', async () => {
+    for (const recovery of ['active', 'inactive', 'offline']) {
+        const f = fixture();
+        let reads = 0;
+        f.api.get = async path => {
+            if (path !== monitoringPath) return wireSample(1000, MB);
+            if (++reads === 1) return inactiveRun;
+            if (recovery === 'offline') throw new Error('Offline');
+            return { ...inactiveRun, active: recovery === 'active' };
+        };
+        const calls = [];
+        f.api.post = async path => {
+            calls.push(path);
+            if (path.endsWith('/activate')) throw new Error('Reply lost');
+            return { runId: 'later', active: false };
+        };
+        await f.startMonitoring();
+        assert.equal(f.store.monitoring, recovery === 'active');
+        if (recovery !== 'active') {
+            if (recovery === 'offline') await f.startMonitoring();
+            assert.deepEqual(f.toasts, []);
+            const tab = f.ThreadViewerTab();
+            assert.match(textContent(tab), /has not confirmed the start/);
+            collect(tab, n => n.type === 'button' && n.children.includes('Stop this run'))[0].props.onClick();
+        } else {
+            f.stopMonitoring();
+        }
+        await f.store.deactivating;
+        assert.deepEqual(calls, [monitoringPath + '/next/activate', monitoringPath + '/next/deactivate']);
+        assert.equal(f.store.runId, null);
+    }
+});
+
+test('retrying a stop after another client starts never retargets the new run', async () => {
+    const f = fixture();
+    f.store.runId = 'old';
+    f.store.monitoring = true;
+    const calls = [];
+    f.api.post = async path => {
+        calls.push(path);
+        if (calls.length === 1) throw new Error('Stop acknowledgement lost');
+        return { runId: 'newer', active: true };
+    };
+    f.stopMonitoring();
+    await f.store.deactivating;
+    f.stopMonitoring();
+    await f.store.deactivating;
+    assert.deepEqual(calls, Array(2).fill(monitoringPath + '/old/deactivate'));
+    assert.match(textContent(f.ThreadViewerTab()), /newer monitoring run is active/);
+    assert.equal(f.store.runId, null);
+});
+
+test('a restart retires an outstanding stop before it can affect the next run', async () => {
+    const f = fixture();
+    f.store.runId = 'old';
+    f.store.monitoring = true;
+    const calls = [];
+    f.api.get = async path => path === monitoringPath ? { runId: 'old', active: true } : wireSample(1000, MB);
+    f.api.post = async path => {
+        calls.push(path);
+        if (calls.length === 1) throw new Error('Stop delivery unknown');
+        return confirmControl(path);
+    };
+    f.stopMonitoring();
+    await f.startMonitoring();
+    assert.deepEqual(calls, [monitoringPath + '/old/deactivate', monitoringPath + '/old/deactivate',
+        monitoringPath + '/next/activate']);
+    assert.equal(f.store.runId, 'next');
     assert.equal(f.store.monitoring, true);
 });
 
@@ -829,6 +913,40 @@ test('an already-open tab keeps using the fallback clock after localStorage beco
     assert.equal(reopen.store.sampling.intervalSeconds, 13);
 });
 
+test('a verified reload restores both controls before a delayed identity reply and keeps cached settings scoped', async () => {
+    for (const overflow of [false, true]) {
+        const prefs = new Map(), tabData = new Map(), db = new IDBFactory();
+        const tab = { getItem: k => tabData.get(k) ?? null, setItem: (k, v) => tabData.set(k, v) };
+        const open = () => {
+            const f = fixture(null, prefs, Date, db, tab);
+            if (overflow) f.localStorage.setItem = () => { throw new Error('Quota exceeded'); };
+            return f;
+        };
+        const first = open();
+        await first.syncSamplingSettings();
+        first.setSamplingSetting('intervalSeconds', 60);
+        first.setSamplingSetting('historyMinutes', 24);
+        await waitForSamplingSave(first);
+
+        const reload = open();
+        let identify;
+        reload.api.server.id = () => new Promise(resolve => { identify = resolve; });
+        const restored = new Promise(resolve => reload.store.listeners.add(() => {
+            if (reload.store.sampling.intervalSeconds === 60 && reload.store.sampling.historyMinutes === 24) resolve();
+        }));
+        const lookup = reload.syncSamplingSettings();
+        await restored;
+        reload.store.monitoring = true;
+        reload.api.get = async () => wireSample(1000, MB);
+        await reload.fetchSnapshot();
+        assert.deepEqual([...reload.timers.values()].map(t => t.delay), [60000]);
+        identify('engine-b');
+        await lookup;
+        assert.deepEqual({ ...reload.store.sampling }, { intervalSeconds: 5, historyMinutes: 5 });
+        assert.deepEqual(Object.keys(reload.store.samplingEdits), []);
+    }
+});
+
 test('an identified login saves across reload and logout while a fresh identity request is delayed', async () => {
     const prefs = new Map(), tabData = new Map();
     const tab = { getItem: key => tabData.get(key) ?? null, setItem: (key, value) => tabData.set(key, value) };
@@ -1025,7 +1143,8 @@ test('numeric sampling input applies valid whole seconds and reschedules without
     await inFlight;
     assert.deepEqual([...f.timers.values()].map(timer => timer.delay), [1000]);
     assert.equal(f.store.snapshot.threads[0].allocatedMBPerSecond, 2);
-    f.api.post = async () => null;
+    f.api.post = confirmControl;
+    f.store.runId = 'old';
     f.stopMonitoring();
     assert.equal(f.timers.size, 0);
 });
@@ -1073,7 +1192,7 @@ test('an idle mounted viewer restores saved settings after an ID outage without 
         return 'engine-a';
     };
     const paths = [];
-    f.api.get = async path => { paths.push(path); return false; };
+    f.api.get = async path => { paths.push(path); return inactiveRun; };
     const unmount = mountViewer(f);
     await f.store.samplingLookup;
     const [id, timer] = [...f.timers][0];
@@ -1084,7 +1203,7 @@ test('an idle mounted viewer restores saved settings after an ID outage without 
     assert.equal(f.store.sampling.intervalSeconds, 17);
     assert.equal(f.store.sampling.historyMinutes, 12);
     assert.equal(requests, 2);
-    assert.deepEqual(paths, ['/extensions/threadviewer/active']);
+    assert.deepEqual(paths, [monitoringPath]);
     assert.equal(f.timers.size, 0);
     unmount();
 });

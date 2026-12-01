@@ -1054,7 +1054,8 @@ var store = {
   monitoring: false,
   starting: false,
   deactivating: null,
-  stopUnconfirmed: false,
+  runId: null,
+  controlStatus: null,
   snapshot: null,
   // last normalized snapshot — retained after Stop
   allocationBaseline: null,
@@ -1199,18 +1200,25 @@ function syncSamplingSettings() {
     return store.samplingLookup;
   }
   const names = Object.keys(SAMPLING_FIELDS);
-  const restore = (name, record) => {
-    if (!record || store.samplingKey || store.samplingReservations[name] || activeSamplingSession() !== session) return;
-    const staged = latestRecord(store.samplingEdits[name], record);
-    if (store.samplingEdits[name] === staged) return;
-    store.samplingEdits[name] = staged;
-    applySamplingSettings({ ...store.sampling, [name]: staged.value });
-  };
   const stagedReads = names.map((name) => {
-    restore(name, localSamplingRecord(session.pendingKey, name));
-    return overflowSamplingRecord(session.pendingKey, name).then((record) => {
-      restore(name, record);
-      return record;
+    const pendingLocal = localSamplingRecord(session.pendingKey, name);
+    const savedLocal = localSamplingRecord(session.verifiedKey, name);
+    const restore = (pending, saved) => {
+      if (store.samplingKey || store.samplingReservations[name] || activeSamplingSession() !== session) return;
+      const edit = latestRecord(store.samplingEdits[name], pendingLocal, pending);
+      const visible = latestRecord(edit, savedLocal, saved);
+      const editChanged = edit && store.samplingEdits[name] !== edit;
+      if (!visible || !editChanged && store.sampling[name] === visible.value) return;
+      if (edit) store.samplingEdits[name] = edit;
+      applySamplingSettings({ ...store.sampling, [name]: visible.value });
+    };
+    restore(null, null);
+    return Promise.all([
+      overflowSamplingRecord(session.pendingKey, name),
+      overflowSamplingRecord(session.verifiedKey, name)
+    ]).then(([pending, saved]) => {
+      restore(pending, saved);
+      return pending;
     });
   });
   const lookup = Promise.resolve().then(() => api.server?.id ? api.server.id() : api.get("/server/id", null, { raw: true })).then(async (serverId) => {
@@ -1310,7 +1318,8 @@ function invalidateSampleRequests() {
 function resetSession() {
   invalidateSampleRequests();
   store.deactivating = null;
-  store.stopUnconfirmed = false;
+  store.runId = null;
+  store.controlStatus = null;
   store.monitoring = false;
   store.starting = false;
   store.synced = false;
@@ -1375,6 +1384,14 @@ async function fetchSnapshot() {
     }
   }
 }
+function monitoringState(raw) {
+  if (!raw?.runId || typeof raw.runId !== "string" || ![true, false, "true", "false"].includes(raw.active)) {
+    throw new Error("The engine returned an invalid monitoring state.");
+  }
+  return { runId: raw.runId, active: asBool(raw.active) };
+}
+var readMonitoringState = () => api.get(EXT + "/monitoring").then(monitoringState);
+var changeRun = (runId, command) => api.post(EXT + "/monitoring/" + encodeURIComponent(runId) + "/" + command).then(monitoringState);
 async function startMonitoring() {
   if (store.monitoring || store.starting) return;
   const generation = invalidateSampleRequests();
@@ -1385,18 +1402,40 @@ async function startMonitoring() {
       await store.deactivating;
       if (generation !== store.samplingGeneration) return;
     }
-    await api.post(EXT + "/activate");
+    let state = await readMonitoringState();
     if (generation !== store.samplingGeneration) return;
+    if (store.controlStatus === "stopUnconfirmed" && state.runId === store.runId) {
+      state = await changeRun(state.runId, "deactivate");
+      if (generation !== store.samplingGeneration) return;
+    }
+    store.runId = state.runId;
+    if (!state.active) {
+      store.controlStatus = "startUnconfirmed";
+      try {
+        state = await changeRun(store.runId, "activate");
+      } catch (failure) {
+        if (generation !== store.samplingGeneration) return;
+        state = await readMonitoringState();
+        if (state.runId === store.runId && !state.active) throw failure;
+      }
+    }
+    if (generation !== store.samplingGeneration) return;
+    if (state.runId !== store.runId) {
+      store.runId = null;
+      store.controlStatus = state.active ? "superseded" : "ended";
+      return;
+    }
+    if (!state.active) throw new Error("The engine did not confirm activation.");
     store.monitoring = true;
-    store.stopUnconfirmed = false;
+    store.controlStatus = null;
     store.error = null;
     store.notInstalledStatus = null;
     fetchSnapshot();
   } catch (e) {
     if (generation !== store.samplingGeneration) return;
-    if (notInstalled(e)) {
+    if (notInstalled(e) && !store.runId) {
       store.notInstalledStatus = e.status;
-    } else {
+    } else if (store.controlStatus !== "startUnconfirmed") {
       toast("Failed to activate thread monitoring: " + e.message, "error");
     }
   } finally {
@@ -1407,16 +1446,17 @@ async function startMonitoring() {
   }
 }
 function stopMonitoring() {
-  if (store.deactivating || store.starting || !store.monitoring && !store.stopUnconfirmed) return;
+  if (!store.runId || store.deactivating || store.starting) return;
   store.monitoring = false;
   invalidateSampleRequests();
-  const finish = (unconfirmed) => {
+  const finish = (state) => {
     if (store.deactivating !== stopping) return;
     store.deactivating = null;
-    store.stopUnconfirmed = unconfirmed;
+    if (state) store.runId = null;
+    store.controlStatus = !state ? "stopUnconfirmed" : state.active ? "superseded" : null;
     emit();
   };
-  const stopping = api.post(EXT + "/deactivate").then(() => finish(false), () => finish(true));
+  const stopping = changeRun(store.runId, "deactivate").then(finish, () => finish(null));
   store.deactivating = stopping;
   emit();
 }
@@ -1425,8 +1465,9 @@ async function syncWithServer() {
   store.synced = true;
   const generation = store.samplingGeneration;
   try {
-    const active = asBool(await api.get(EXT + "/active"));
-    if (active && generation === store.samplingGeneration) {
+    const state = await readMonitoringState();
+    if (state.active && generation === store.samplingGeneration) {
+      store.runId = state.runId;
       store.monitoring = true;
       fetchSnapshot();
     }
@@ -1860,6 +1901,7 @@ function ThreadViewerTab() {
   );
   const saveStates = Object.values(store.samplingSaveState);
   const controlGeneration = store.samplingGeneration;
+  const unresolvedRun = !!store.runId && !monitoring && !starting && !store.deactivating;
   const awaitingEngine = !store.samplingSession?.verifiedKey && (Object.keys(store.samplingEdits).length > 0 || Object.keys(store.samplingReservations).length > 0);
   const settingsControl = /* @__PURE__ */ React.createElement("div", { key: samplingUserId(), className: "thread-viewer-sampling" }, /* @__PURE__ */ React.createElement(SamplingField, { name: "intervalSeconds", label: "Sample every", unit: "s", value: sampling.intervalSeconds }), /* @__PURE__ */ React.createElement(SamplingField, { name: "historyMinutes", label: "Chart window", unit: "min", value: sampling.historyMinutes }));
   const setFilter = (key, value) => {
@@ -1891,8 +1933,13 @@ function ThreadViewerTab() {
     status = "Starting monitoring\u2026";
   } else if (store.deactivating) {
     status = "Stopping monitoring on the engine\u2026";
-  } else if (store.stopUnconfirmed) {
-    status = "Local polling stopped. The engine has not confirmed the stop.";
+  } else if (store.controlStatus) {
+    status = {
+      startUnconfirmed: "The engine has not confirmed the start. Start again or stop this run.",
+      stopUnconfirmed: "Local polling stopped. The engine has not confirmed the stop.",
+      superseded: "Local polling stopped. A newer monitoring run is active on the engine.",
+      ended: "This monitoring run ended before capture started."
+    }[store.controlStatus];
   } else if (monitoring) {
     status = snapshot ? `Threads: ${snapshot.totalThreadCount}  |  Daemon: ${snapshot.daemonThreadCount}  |  Peak: ${snapshot.peakThreadCount}` : "Starting\u2026";
     if (error) status = "Error: " + error;
@@ -1901,7 +1948,7 @@ function ThreadViewerTab() {
   }
   let emptyText = null;
   if (notInstalledStatus !== null) {
-    emptyText = `The Thread Viewer engine plugin is not installed on this engine (${EXT} answered ${notInstalledStatus}). Install the thread-viewer extension and restart the engine.`;
+    emptyText = `Thread Viewer is unavailable on this engine (HTTP ${notInstalledStatus}). Check that matching Thread Viewer components are installed and reconnect.`;
   } else if (!snapshot) {
     emptyText = monitoring ? error ? `Thread snapshot unavailable: ${error}` : "Waiting for the first thread snapshot\u2026" : "Click Start Monitoring to begin capturing thread snapshots.";
   } else if (!rows.length) {
@@ -1996,9 +2043,9 @@ function ThreadViewerTab() {
     },
     /* @__PURE__ */ React.createElement("option", { value: "" }, "All Associations"),
     associations.map((kind) => /* @__PURE__ */ React.createElement("option", { key: kind, value: kind }, associationLabel(kind)))
-  ), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn btn-sm", onClick: clearFilters }, "Clear Filters")), /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-diagnostics" }, awaitingEngine && /* @__PURE__ */ React.createElement("span", { role: "status" }, "Keep this tab open and stay signed in until the engine is identified. Signing out will discard these sampling changes."), saveStates.includes("unsaved") ? /* @__PURE__ */ React.createElement("span", { role: "status" }, "Browser storage could not save your sampling preferences.", " ", /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn", onClick: retrySamplingSave }, "Retry save")) : saveStates.includes("saving") && /* @__PURE__ */ React.createElement("span", { role: "status" }, "Saving sampling preferences\u2026"), snapshot && snapshot.deadlockDetected && /* @__PURE__ */ React.createElement("span", { role: "alert", className: "text-err font-bold" }, "DEADLOCK DETECTED"), /* @__PURE__ */ React.createElement("span", { role: "status", className: "thread-viewer-status " + (error && monitoring || store.stopUnconfirmed ? "text-err" : "text-text-faint") }, status), store.stopUnconfirmed && !starting && !store.deactivating && /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn btn-sm", onClick: () => {
-    if (store.stopUnconfirmed && store.samplingGeneration === controlGeneration) stopMonitoring();
-  } }, "Retry stop")), /* @__PURE__ */ React.createElement(
+  ), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn btn-sm", onClick: clearFilters }, "Clear Filters")), /* @__PURE__ */ React.createElement("div", { className: "thread-viewer-diagnostics" }, awaitingEngine && /* @__PURE__ */ React.createElement("span", { role: "status" }, "Keep this tab open and stay signed in until the engine is identified. Signing out will discard these sampling changes."), saveStates.includes("unsaved") ? /* @__PURE__ */ React.createElement("span", { role: "status" }, "Browser storage could not save your sampling preferences.", " ", /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn", onClick: retrySamplingSave }, "Retry save")) : saveStates.includes("saving") && /* @__PURE__ */ React.createElement("span", { role: "status" }, "Saving sampling preferences\u2026"), snapshot && snapshot.deadlockDetected && /* @__PURE__ */ React.createElement("span", { role: "alert", className: "text-err font-bold" }, "DEADLOCK DETECTED"), /* @__PURE__ */ React.createElement("span", { role: "status", className: "thread-viewer-status " + (error && monitoring || unresolvedRun ? "text-err" : "text-text-faint") }, status), unresolvedRun && /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn btn-sm", onClick: () => {
+    if (store.samplingGeneration === controlGeneration) stopMonitoring();
+  } }, store.controlStatus === "startUnconfirmed" ? "Stop this run" : "Retry stop")), /* @__PURE__ */ React.createElement(
     HeapMemory,
     {
       snapshot,

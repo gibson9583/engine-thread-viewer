@@ -111,7 +111,9 @@ status table with the same features as the Swing panel:
 - Thread data is retained after Stop for browsing and export
 
 The monitoring session survives tab switches and dashboard selection changes, and the tab
-resyncs with the engine's monitoring state on load (`GET /extensions/threadviewer/active`).
+resyncs with the engine's monitoring state on load (`GET /extensions/threadviewer/monitoring`).
+Both administrators bind Stop and Retry stop to the run they started or joined. If a Start
+reply is lost, the viewer checks the engine and resumes capture when it confirms the run.
 Without the Web Support plugin (or when only the Swing client is used) the `webadmin/`
 folder is simply ignored and the Swing tab works as before.
 

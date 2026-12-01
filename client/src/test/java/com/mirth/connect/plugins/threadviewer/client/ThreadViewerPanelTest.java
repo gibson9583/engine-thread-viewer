@@ -7,7 +7,6 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.awt.Dimension;
 import java.awt.Point;
-import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -31,7 +30,10 @@ import javax.swing.event.DocumentListener;
 import org.junit.jupiter.api.Test;
 
 import com.mirth.connect.plugins.threadviewer.client.ThreadMemoryHistory.HeapSample;
+import com.mirth.connect.client.core.ClientException;
+import com.mirth.connect.plugins.threadviewer.shared.MonitoringState;
 import com.mirth.connect.plugins.threadviewer.shared.ThreadSnapshot;
+import com.mirth.connect.plugins.threadviewer.shared.ThreadViewerServletInterface;
 
 class ThreadViewerPanelTest {
 
@@ -230,21 +232,19 @@ class ThreadViewerPanelTest {
         var reads = new AtomicInteger();
         var panelRef = new AtomicReference<ThreadViewerPanel>();
         ThreadSnapshot next = memorySample(5_000L, 9_000_000L);
-        var api = new ThreadViewerPanel.SnapshotApi() {
-            @Override public void activate() {}
-            @Override public void deactivate() {}
-            @Override public ThreadSnapshot fetchSnapshot() throws Exception {
+        var api = new TestServlet() {
+            @Override public ThreadSnapshot getThreadSnapshot() throws ClientException {
                 if (reads.incrementAndGet() == 1) {
                     firstRead.countDown();
-                    assertTrue(allowFailure.await(3, TimeUnit.SECONDS));
-                    throw new IOException("Unavailable");
+                    awaitReply(allowFailure);
+                    throw new ClientException("Unavailable");
                 }
                 return next;
             }
         };
         try {
             onEdt(() -> {
-                var panel = new ThreadViewerPanel(api);
+                var panel = new ThreadViewerPanel(() -> api);
                 panelRef.set(panel);
                 update(panel, memorySample(1_000L, 1_000_000L));
                 update(panel, memorySample(2_000L, 3_000_000L));
@@ -407,21 +407,25 @@ class ThreadViewerPanelTest {
         AtomicInteger activations = new AtomicInteger();
         BlockingQueue<String> controls = new LinkedBlockingQueue<>();
         AtomicReference<ThreadViewerPanel> panelRef = new AtomicReference<>();
-        ThreadViewerPanel.SnapshotApi api = new ThreadViewerPanel.SnapshotApi() {
-            @Override public void activate() throws Exception {
+        var api = new TestServlet() {
+            @Override public MonitoringState activateRun(String runId) throws ClientException {
                 int activation = activations.incrementAndGet();
                 controls.add("activate " + activation);
                 if (activation == 1) {
                     firstActivation.countDown();
-                    assertTrue(releaseActivation.await(3, TimeUnit.SECONDS));
+                    awaitReply(releaseActivation);
                 }
+                return super.activateRun(runId);
             }
-            @Override public void deactivate() { controls.add("deactivate"); }
-            @Override public ThreadSnapshot fetchSnapshot() { return snapshot(thread(42, "current", "Current")); }
+            @Override public MonitoringState deactivateRun(String runId) throws ClientException {
+                controls.add("deactivate");
+                return super.deactivateRun(runId);
+            }
+            @Override public ThreadSnapshot getThreadSnapshot() { return snapshot(thread(42, "current", "Current")); }
         };
         try {
             onEdt(() -> {
-                ThreadViewerPanel panel = new ThreadViewerPanel(api);
+                ThreadViewerPanel panel = new ThreadViewerPanel(() -> api);
                 panelRef.set(panel);
                 field(panel, "table", JTable.class).getModel().addTableModelListener(e -> receivedSnapshot.countDown());
                 panel.activateMonitoring();
@@ -452,18 +456,20 @@ class ThreadViewerPanelTest {
         CountDownLatch releaseFetch = new CountDownLatch(1);
         CountDownLatch deactivated = new CountDownLatch(1);
         AtomicReference<ThreadViewerPanel> panelRef = new AtomicReference<>();
-        ThreadViewerPanel.SnapshotApi api = new ThreadViewerPanel.SnapshotApi() {
-            @Override public void activate() {}
-            @Override public void deactivate() { deactivated.countDown(); }
-            @Override public ThreadSnapshot fetchSnapshot() throws Exception {
+        var api = new TestServlet() {
+            @Override public MonitoringState deactivateRun(String runId) throws ClientException {
+                deactivated.countDown();
+                return super.deactivateRun(runId);
+            }
+            @Override public ThreadSnapshot getThreadSnapshot() throws ClientException {
                 fetchStarted.countDown();
-                assertTrue(releaseFetch.await(3, TimeUnit.SECONDS));
+                awaitReply(releaseFetch);
                 return snapshot(thread(99, "previous-session", "Previous session"));
             }
         };
         try {
             onEdt(() -> {
-                ThreadViewerPanel panel = new ThreadViewerPanel(api);
+                ThreadViewerPanel panel = new ThreadViewerPanel(() -> api);
                 panelRef.set(panel);
                 panel.activateMonitoring();
             });
@@ -492,23 +498,25 @@ class ThreadViewerPanelTest {
         CountDownLatch deactivated = new CountDownLatch(1);
         AtomicInteger requests = new AtomicInteger();
         AtomicReference<ThreadViewerPanel> panelRef = new AtomicReference<>();
-        ThreadViewerPanel.SnapshotApi api = new ThreadViewerPanel.SnapshotApi() {
-            @Override public void activate() {}
-            @Override public void deactivate() { deactivated.countDown(); }
-            @Override public ThreadSnapshot fetchSnapshot() throws Exception {
+        var api = new TestServlet() {
+            @Override public MonitoringState deactivateRun(String runId) throws ClientException {
+                deactivated.countDown();
+                return super.deactivateRun(runId);
+            }
+            @Override public ThreadSnapshot getThreadSnapshot() throws ClientException {
                 if (requests.incrementAndGet() == 1) {
                     initialFetch.countDown();
-                    assertTrue(releaseInitial.await(3, TimeUnit.SECONDS));
+                    awaitReply(releaseInitial);
                 } else {
                     manualFetch.countDown();
-                    assertTrue(releaseManual.await(3, TimeUnit.SECONDS));
+                    awaitReply(releaseManual);
                 }
                 return snapshot(thread(1, "channel", "Channel"));
             }
         };
         try {
             onEdt(() -> {
-                ThreadViewerPanel panel = new ThreadViewerPanel(api);
+                ThreadViewerPanel panel = new ThreadViewerPanel(() -> api);
                 panelRef.set(panel);
                 panel.activateMonitoring();
             });
@@ -537,16 +545,16 @@ class ThreadViewerPanelTest {
         var failed = new CountDownLatch(1);
         var stopped = new CountDownLatch(1);
         var attempts = new AtomicInteger();
-        var api = new ThreadViewerPanel.SnapshotApi() {
-            @Override public void activate() {}
-            @Override public void deactivate() throws IOException {
-                if (attempts.incrementAndGet() == 1) throw new IOException("Connection lost");
+        var api = new TestServlet() {
+            @Override public MonitoringState deactivateRun(String runId) throws ClientException {
+                if (attempts.incrementAndGet() == 1) throw new ClientException("Connection lost");
+                return super.deactivateRun(runId);
             }
-            @Override public ThreadSnapshot fetchSnapshot() { return snapshot(thread(1, "channel", "Channel")); }
+            @Override public ThreadSnapshot getThreadSnapshot() { return snapshot(thread(1, "channel", "Channel")); }
         };
         try {
             onEdt(() -> {
-                var viewer = new ThreadViewerPanel(api);
+                var viewer = new ThreadViewerPanel(() -> api);
                 panel.set(viewer);
                 field(viewer, "table", JTable.class).getModel().addTableModelListener(e -> captured.countDown());
                 field(viewer, "statusLabel", JLabel.class).addPropertyChangeListener("text", event -> {
@@ -572,6 +580,139 @@ class ThreadViewerPanelTest {
             onEdt(() -> assertFalse(field(panel.get(), "retryStopBtn", JButton.class).isVisible()));
         } finally {
             if (panel.get() != null) onEdt(() -> panel.get().deactivateMonitoring());
+        }
+    }
+
+    @Test
+    void aCommittedStartWithALostReplyCanBeFollowedOrStoppedWhileInFlight() throws Exception {
+        for (boolean stopWhileStarting : List.of(false, true)) {
+            var activated = new CountDownLatch(1);
+            var releaseReply = new CountDownLatch(1);
+            var captured = new CountDownLatch(1);
+            var stopped = new CountDownLatch(1);
+            var panel = new AtomicReference<ThreadViewerPanel>();
+            var servlet = new TestServlet() {
+                @Override public MonitoringState activateRun(String id) throws ClientException {
+                    super.activateRun(id);
+                    activated.countDown();
+                    awaitReply(releaseReply);
+                    throw new ClientException("Activation acknowledgement lost");
+                }
+                @Override public MonitoringState deactivateRun(String id) throws ClientException {
+                    assertEquals("0", id);
+                    var state = super.deactivateRun(id);
+                    stopped.countDown();
+                    return state;
+                }
+                @Override public ThreadSnapshot getThreadSnapshot() {
+                    captured.countDown();
+                    return snapshot(thread(1, "channel", "Channel"));
+                }
+            };
+            try {
+                onEdt(() -> {
+                    panel.set(new ThreadViewerPanel(() -> servlet));
+                    panel.get().activateMonitoring();
+                });
+                assertTrue(activated.await(3, TimeUnit.SECONDS));
+                if (stopWhileStarting) onEdt(() -> panel.get().deactivateMonitoring());
+                releaseReply.countDown();
+                if (!stopWhileStarting) {
+                    assertTrue(captured.await(3, TimeUnit.SECONDS));
+                    onEdt(() -> panel.get().deactivateMonitoring());
+                }
+                assertTrue(stopped.await(3, TimeUnit.SECONDS));
+                assertFalse(servlet.isActive());
+                assertEquals(stopWhileStarting ? 1 : 0, captured.getCount());
+            } finally {
+                releaseReply.countDown();
+                if (panel.get() != null) onEdt(() -> panel.get().deactivateMonitoring());
+            }
+        }
+    }
+
+    @Test
+    void anUnreachableEngineKeepsTheOriginalStopActionAcrossStartRetries() throws Exception {
+        var messages = new LinkedBlockingQueue<String>();
+        var panel = new AtomicReference<ThreadViewerPanel>();
+        var servlet = new TestServlet() {
+            private boolean offline;
+
+            @Override public MonitoringState getMonitoringState() throws ClientException {
+                if (offline) throw new ClientException("Engine unreachable");
+                return super.getMonitoringState();
+            }
+            @Override public MonitoringState activateRun(String id) throws ClientException {
+                super.activateRun(id);
+                offline = true;
+                throw new ClientException("Start reply lost");
+            }
+            @Override public MonitoringState deactivateRun(String id) throws ClientException {
+                assertEquals("0", id);
+                offline = false;
+                return super.deactivateRun(id);
+            }
+            @Override public ThreadSnapshot getThreadSnapshot() { throw new AssertionError("Unexpected capture"); }
+        };
+        onEdt(() -> {
+            panel.set(new ThreadViewerPanel(() -> servlet));
+            field(panel.get(), "statusLabel", JLabel.class).addPropertyChangeListener("text", event -> {
+                String status = (String) event.getNewValue();
+                if (status.contains("has not confirmed") || status.equals("Monitoring stopped.")) messages.add(status);
+            });
+        });
+        try {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                onEdt(() -> panel.get().activateMonitoring());
+                assertEquals("The engine has not confirmed the start. Start again or stop this run.",
+                        messages.poll(3, TimeUnit.SECONDS));
+            }
+            onEdt(() -> {
+                var stop = field(panel.get(), "retryStopBtn", JButton.class);
+                assertTrue(stop.isVisible());
+                assertEquals("Stop this run", stop.getText());
+                stop.doClick(0);
+            });
+            assertEquals("Monitoring stopped.", messages.poll(3, TimeUnit.SECONDS));
+            assertFalse(servlet.isActive());
+        } finally {
+            onEdt(() -> panel.get().deactivateMonitoring());
+        }
+    }
+
+    private abstract static class TestServlet implements ThreadViewerServletInterface {
+        private int run;
+        private boolean active;
+
+        @Override public MonitoringState getMonitoringState() throws ClientException {
+            return new MonitoringState(String.valueOf(run), active);
+        }
+        @Override public MonitoringState activateRun(String id) throws ClientException {
+            if (String.valueOf(run).equals(id)) active = true;
+            return getMonitoringState();
+        }
+        @Override public MonitoringState deactivateRun(String id) throws ClientException {
+            if (String.valueOf(run).equals(id)) {
+                active = false;
+                run++;
+            }
+            return getMonitoringState();
+        }
+        @Override public boolean activate() { throw new AssertionError("Unscoped activation"); }
+        @Override public void deactivate() { throw new AssertionError("Unscoped stop"); }
+        @Override public boolean isActive() { return active; }
+    }
+
+    // Some transports finish an outstanding read even after the poller is interrupted.
+    private static void awaitReply(CountDownLatch latch) {
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (true) {
+            try {
+                assertTrue(latch.await(end - System.nanoTime(), TimeUnit.NANOSECONDS));
+                return;
+            } catch (InterruptedException ignored) {
+                // Wait for the actual reply so the test exercises its stale generation.
+            }
         }
     }
 
