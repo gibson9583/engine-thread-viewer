@@ -211,6 +211,10 @@ var TV_CSS = `/*! tailwindcss v4.3.2 | MIT License | https://tailwindcss.com */
     outline-style: var(--tw-outline-style);
     outline-width: 1px;
   }
+  .blur {
+    --tw-blur: blur(8px);
+    filter: var(--tw-blur,) var(--tw-brightness,) var(--tw-contrast,) var(--tw-grayscale,) var(--tw-hue-rotate,) var(--tw-invert,) var(--tw-saturate,) var(--tw-sepia,) var(--tw-drop-shadow,);
+  }
   .filter {
     filter: var(--tw-blur,) var(--tw-brightness,) var(--tw-contrast,) var(--tw-grayscale,) var(--tw-hue-rotate,) var(--tw-invert,) var(--tw-saturate,) var(--tw-sepia,) var(--tw-drop-shadow,);
   }
@@ -1483,17 +1487,30 @@ function ThreadViewerTab() {
         delete pressedActions.current.pointer;
       },
       onKeyDown: (e) => {
-        if (e.key !== " " && e.key !== "Enter") return;
-        if (e.repeat) e.preventDefault();
-        else pressedActions.current.keyboard = toggleMonitoring;
+        if (e.key === " ") {
+          e.preventDefault();
+          if (!e.repeat) pressedActions.current.space = toggleMonitoring;
+        } else if (e.key === "Enter" && e.repeat) {
+          e.preventDefault();
+        }
+      },
+      onKeyUp: (e) => {
+        if (e.key !== " ") return;
+        e.preventDefault();
+        const action = pressedActions.current.space;
+        delete pressedActions.current.space;
+        action?.();
       },
       onBlur: () => {
-        delete pressedActions.current.keyboard;
+        delete pressedActions.current.space;
       },
       onClick: (e) => {
-        const input = e.detail > 0 ? "pointer" : "keyboard";
-        const action = pressedActions.current[input] ?? toggleMonitoring;
-        delete pressedActions.current[input];
+        if (e.detail === 0) {
+          toggleMonitoring();
+          return;
+        }
+        const action = pressedActions.current.pointer ?? toggleMonitoring;
+        delete pressedActions.current.pointer;
         action();
       }
     },

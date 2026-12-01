@@ -833,17 +833,30 @@ function ThreadViewerTab() {
                     onPointerDown={e => { if (e.button === 0) pressedActions.current.pointer = toggleMonitoring; }}
                     onPointerCancel={() => { delete pressedActions.current.pointer; }}
                     onKeyDown={e => {
-                        if (e.key !== ' ' && e.key !== 'Enter') return;
-                        if (e.repeat) e.preventDefault();
-                        else pressedActions.current.keyboard = toggleMonitoring;
+                        if (e.key === ' ') {
+                            e.preventDefault();
+                            if (!e.repeat) pressedActions.current.space = toggleMonitoring;
+                        } else if (e.key === 'Enter' && e.repeat) {
+                            e.preventDefault();
+                        }
                     }}
-                    onBlur={() => { delete pressedActions.current.keyboard; }}
+                    onKeyUp={e => {
+                        if (e.key !== ' ') return;
+                        // Some browsers still dispatch a click on Space release after refocus.
+                        e.preventDefault();
+                        const action = pressedActions.current.space;
+                        delete pressedActions.current.space;
+                        action?.();
+                    }}
+                    onBlur={() => { delete pressedActions.current.space; }}
                     onClick={e => {
-                        // The button can switch actions between press and click. A click-only
-                        // activation from assistive technology uses the current action.
-                        const input = e.detail > 0 ? 'pointer' : 'keyboard';
-                        const action = pressedActions.current[input] ?? toggleMonitoring;
-                        delete pressedActions.current[input];
+                        // Native Enter and click-only assistive activation use the current action.
+                        if (e.detail === 0) {
+                            toggleMonitoring();
+                            return;
+                        }
+                        const action = pressedActions.current.pointer ?? toggleMonitoring;
+                        delete pressedActions.current.pointer;
                         action();
                     }}>
                     {monitoring ? 'Stop Monitoring' : 'Start Monitoring'}

@@ -79,7 +79,8 @@ const detailsButton = f => {
 };
 const keyEvent = (key, extra = {}) => {
     const target = {};
-    return { key, target, currentTarget: target, preventDefault() {}, ...extra };
+    return { key, target, currentTarget: target, defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; }, ...extra };
 };
 
 test('compiled table exposes stable filter IDs, keyboard sorting and horizontal scroll', () => {
@@ -607,7 +608,10 @@ test('a held monitoring button cannot reverse its action on peer stop or initial
             const f = fixture();
             const button = monitoringButton(f);
             const down = props => pointer ? props.onPointerDown({ button: 0 }) : props.onKeyDown(keyEvent(' '));
-            const click = props => props.onClick({ detail: pointer ? 1 : 0 });
+            const release = props => {
+                if (pointer) props.onClick({ detail: 1 });
+                else props.onKeyUp(keyEvent(' '));
+            };
             const state = { runId: 'peer', active: !wasMonitoring };
             const posts = [];
             f.api.get = async path => path === monitoringPath ? state : wireCapture(state,
@@ -624,15 +628,91 @@ test('a held monitoring button cannot reverse its action on peer stop or initial
             assert.equal(f.store.monitoring, !wasMonitoring);
             const updated = button();
             if (!pointer) updated.onKeyDown(keyEvent(' ', { repeat: true }));
-            click(updated);
+            release(updated);
             await new Promise(setImmediate);
             assert.deepEqual(posts, [], 'Release must not send the opposite command');
             down(updated);
-            click(updated);
+            release(updated);
             await new Promise(setImmediate);
             assert.deepEqual(posts, [monitoringPath + '/peer/' + (wasMonitoring ? 'activate' : 'deactivate')]);
         }
     }
+});
+
+test('Enter and click-only activation do not consume a held Space press', async () => {
+    for (const input of ['Enter', 'click-only']) {
+        const f = fixture();
+        const button = monitoringButton(f);
+        const peer = { runId: 'peer', active: true };
+        let state = peer;
+        const posts = [];
+        f.api.get = async path => path === monitoringPath ? state : wireCapture(state, memorySample(1000, MB));
+        f.api.post = async path => {
+            posts.push(path);
+            state = await confirmControl(path);
+            return state;
+        };
+
+        const press = keyEvent(' ');
+        button().onKeyDown(press);
+        assert.equal(press.defaultPrevented, true);
+        await f.syncWithServer();
+        assert.equal(f.store.monitoring, true);
+        if (input === 'Enter') {
+            const enter = keyEvent('Enter');
+            button().onKeyDown(enter);
+            assert.equal(enter.defaultPrevented, false, 'A fresh Enter retains its native click');
+        }
+        button().onClick({ detail: 0 });
+        await f.store.deactivating;
+        assert.equal(f.store.monitoring, false);
+        assert.deepEqual(posts, [monitoringPath + '/peer/deactivate']);
+
+        const release = keyEvent(' ');
+        button().onKeyUp(release);
+        assert.equal(release.defaultPrevented, true);
+        await new Promise(setImmediate);
+        assert.deepEqual(posts, [monitoringPath + '/peer/deactivate']);
+    }
+});
+
+test('a Space press cancelled by blur stays cancelled after refocus and key repeat', async () => {
+    const f = fixture();
+    const button = monitoringButton(f);
+    const peer = { runId: 'peer', active: true };
+    const posts = [];
+    f.api.get = async path => path === monitoringPath ? peer : wireCapture(peer, memorySample(1000, MB));
+    f.api.post = async path => {
+        posts.push(path);
+        return inactiveRun;
+    };
+
+    const original = button();
+    original.onKeyDown(keyEvent(' '));
+    original.onBlur();
+    await f.syncWithServer();
+    assert.equal(f.store.monitoring, true);
+
+    const updated = button();
+    const repeat = keyEvent(' ', { repeat: true });
+    const release = keyEvent(' ');
+    updated.onKeyDown(repeat);
+    updated.onKeyUp(release);
+    assert.equal(repeat.defaultPrevented, true);
+    assert.equal(release.defaultPrevented, true);
+    assert.deepEqual(posts, []);
+
+    updated.onKeyDown(keyEvent(' '));
+    updated.onBlur();
+    updated.onKeyUp(keyEvent(' '));
+    assert.deepEqual(posts, [], 'Focus loss cancels even when the command stays the same');
+
+    updated.onKeyDown(keyEvent(' '));
+    assert.deepEqual(posts, [], 'A fresh Space press waits for release');
+    updated.onKeyUp(keyEvent(' '));
+    updated.onKeyUp(keyEvent(' '));
+    await f.store.deactivating;
+    assert.deepEqual(posts, [monitoringPath + '/peer/deactivate']);
 });
 
 test('a fresh Start press remains valid while the previous Stop acknowledgement arrives', async () => {
@@ -656,7 +736,7 @@ test('a fresh Start press remains valid while the previous Stop acknowledgement 
     button().onKeyDown(keyEvent(' '));
     finishStop(inactiveRun);
     await f.store.deactivating;
-    button().onClick({ detail: 0 });
+    button().onKeyUp(keyEvent(' '));
     await new Promise(setImmediate);
     assert.deepEqual(posts, [monitoringPath + '/old/deactivate', monitoringPath + '/next/activate']);
 });
