@@ -22,7 +22,7 @@ function fixture(widths = null) {
         React: { useReducer: () => [0, () => {}], useEffect: () => {}, useRef: () => ({ current: null }),
             useMemo: compute => compute(), useState: value => [value, () => {}], useId: () => 'field-error',
             createElement: node },
-        api: { asList, parseBody: text => JSON.parse(text)['com.mirth.connect.plugins.threadviewer.shared.ThreadSnapshot'] },
+        api: { asList, parseBody: text => Object.values(JSON.parse(text))[0] },
         store: { getState: key => state.get(key), subscribe: (key, listener) => subscriptions.set(key, listener) },
         registerDashboardTab() {},
         router: { currentPath: () => '/dashboard' },
@@ -296,16 +296,21 @@ function memorySample(uptime, allocatedBytes) {
         threads: [{ ...snapshot.threads[0], allocatedBytes }] };
 }
 
-function wireSample(uptime, allocatedBytes) {
-    return JSON.stringify({ 'com.mirth.connect.plugins.threadviewer.shared.ThreadSnapshot': memorySample(uptime, allocatedBytes) });
+function wireCapture(state, snapshot) {
+    return JSON.stringify({ 'com.mirth.connect.plugins.threadviewer.shared.MonitoringSnapshot': { state, snapshot } });
+}
+
+function wireSample(uptime, allocatedBytes, runId = 'next') {
+    return wireCapture({ runId, active: true }, memorySample(uptime, allocatedBytes));
 }
 
 test('fetches raw engine JSON and keeps a one-byte delta near the Java long limit', async () => {
     const f = fixture();
     f.store.monitoring = true;
+    f.store.runId = 'next';
     let samples = 0;
     f.api.get = async (path, params, options) => {
-        assert.equal(path, '/extensions/threadviewer/threads');
+        assert.equal(path, '/extensions/threadviewer/monitoring/next/threads');
         assert.equal(options.raw, true);
         const bytes = ['9223372036854775806', '9223372036854775807'][samples++];
         return wireSample(samples * 1000, 0).replace('"allocatedBytes":0', '"allocatedBytes":' + bytes);
@@ -318,6 +323,7 @@ test('fetches raw engine JSON and keeps a one-byte delta near the Java long limi
 test('a failed read retains the sample, and rates resume using elapsed time between successful reads', async () => {
     const f = fixture();
     f.store.monitoring = true;
+    f.store.runId = 'next';
     f.api.get = async () => wireSample(5000, 10 * MB);
     await f.fetchSnapshot();
     const first = f.store.snapshot;
@@ -348,9 +354,9 @@ test('stopped rates remain visible and earlier requests cannot mutate a new or r
     f.store.monitoring = true;
     f.store.runId = 'old';
     f.api.post = confirmControl;
-    f.api.get = async () => wireSample(1000, 10 * MB);
+    f.api.get = async () => wireSample(1000, 10 * MB, 'old');
     await f.fetchSnapshot();
-    f.api.get = async () => wireSample(3000, 20 * MB);
+    f.api.get = async () => wireSample(3000, 20 * MB, 'old');
     await f.fetchSnapshot();
 
     let finishOld;
@@ -370,7 +376,7 @@ test('stopped rates remain visible and earlier requests cannot mutate a new or r
     assert.equal(newSample.sampleUptimeMillis, 4500);
     assert.equal(newSample.threads[0].allocatedMBPerSecond, null);
     assert.equal(f.store.heapHistory.length, 1);
-    finishOld(wireSample(4000, 30 * MB));
+    finishOld(wireSample(4000, 30 * MB, 'old'));
     await oldCapture;
     assert.equal(f.store.snapshot, newSample);
 
@@ -390,9 +396,9 @@ test('an interrupted restart retains the chart until the first successful replac
     f.api.post = confirmControl;
     f.store.monitoring = true;
     f.store.runId = 'old';
-    f.api.get = async () => wireSample(1000, 10 * MB);
+    f.api.get = async () => wireSample(1000, 10 * MB, 'old');
     await f.fetchSnapshot();
-    f.api.get = async () => wireSample(2000, 20 * MB);
+    f.api.get = async () => wireSample(2000, 20 * MB, 'old');
     await f.fetchSnapshot();
     f.stopMonitoring();
     const history = f.store.heapHistory;
@@ -451,7 +457,7 @@ test('an interrupted stop retains the snapshot and offers an idempotent retry', 
     const f = fixture();
     f.store.monitoring = true;
     f.store.runId = 'old';
-    f.api.get = withInactiveRun(async () => wireSample(1000, MB));
+    f.api.get = withInactiveRun(async path => wireSample(1000, MB, path.split('/').at(-2)));
     await f.fetchSnapshot();
     const snapshot = f.store.snapshot;
     let attempts = 0;
@@ -528,6 +534,44 @@ test('retrying a stop after another client starts never retargets the new run', 
     assert.deepEqual(calls, Array(2).fill(monitoringPath + '/old/deactivate'));
     assert.match(textContent(f.ThreadViewerTab()), /newer monitoring run is active/);
     assert.equal(f.store.runId, null);
+});
+
+test('a peer ending or replacing a run stops polling and retains its last sample', async () => {
+    for (const active of [false, true]) {
+        const f = fixture();
+        f.store.monitoring = true;
+        f.store.runId = 'original';
+        f.api.get = async () => wireSample(1000, MB, 'original');
+        await f.fetchSnapshot();
+        f.api.get = async () => wireSample(2000, 3 * MB, 'original');
+        await f.fetchSnapshot();
+        const old = f.store.snapshot;
+        const history = f.store.heapHistory;
+        const staleStop = collect(f.ThreadViewerTab(), n => n.type === 'button' && n.children.includes('Stop Monitoring'))[0];
+        const posts = [];
+        f.api.post = async path => { posts.push(path); return {runId: 'replacement', active: true}; };
+        f.api.get = async path => {
+            assert.equal(path, monitoringPath + '/original/threads');
+            return wireCapture({runId: 'replacement', active});
+        };
+        await f.fetchSnapshot();
+        assert.equal(f.store.monitoring, false);
+        assert.equal(f.store.runId, null);
+        assert.equal(f.timers.size, 0);
+        assert.equal(f.store.snapshot, old);
+        assert.equal(f.store.heapHistory, history);
+        assert.equal(old.threads[0].allocatedMBPerSecond, 2);
+        assert.match(textContent(f.ThreadViewerTab()), active ? /newer monitoring run/ : /run has ended/);
+        f.api.get = async path => path === monitoringPath ? {runId: 'replacement', active}
+            : wireSample(9000, 20 * MB, 'replacement');
+        await f.startMonitoring();
+        await new Promise(setImmediate);
+        staleStop.props.onClick();
+        assert.equal(f.store.monitoring, true);
+        assert.equal(f.store.heapHistory.length, 1);
+        assert.equal(f.store.snapshot.threads[0].allocatedMBPerSecond, null);
+        assert.deepEqual(posts, active ? [] : [monitoringPath + '/replacement/activate']);
+    }
 });
 
 test('a restart retires an outstanding stop before it can affect the next run', async () => {
@@ -640,6 +684,7 @@ test('captures every five seconds and waits for a slow capture before scheduling
     const f = fixture();
     assert.equal(collect(f.ThreadViewerTab(), n => n.type === 'input' && n.props.type === 'number').length, 0);
     f.store.monitoring = true;
+    f.store.runId = 'next';
     f.api.get = async () => wireSample(5000, 20 * MB);
     await f.fetchSnapshot();
     assert.deepEqual([...f.timers.values()].map(timer => timer.delay), [5000]);
@@ -653,7 +698,6 @@ test('captures every five seconds and waits for a slow capture before scheduling
     assert.deepEqual([...f.timers.values()].map(timer => timer.delay), [5000]);
     assert.equal(f.store.snapshot.threads[0].allocatedMBPerSecond, 2);
     f.api.post = confirmControl;
-    f.store.runId = 'old';
     f.stopMonitoring();
     assert.equal(f.timers.size, 0);
 });
@@ -664,7 +708,7 @@ test('a different signed-in user starts with a cleared viewer and a fresh engine
     f.store.monitoring = true;
     f.store.runId = 'old';
     f.store.heapExpanded = true;
-    f.api.get = async () => wireSample(1000, MB);
+    f.api.get = async () => wireSample(1000, MB, 'old');
     await f.fetchSnapshot();
     f.store.synced = true;
     f.store.mountedViews = 1;

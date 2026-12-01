@@ -74,6 +74,13 @@ public interface ThreadViewerServletInterface extends BaseServletInterface {
             permission = PERMISSION_VIEW, type = ExecuteType.ASYNC, auditable = false)
     public MonitoringState getMonitoringState() throws ClientException;
 
+    @GET
+    @Path("/monitoring/{runId}/threads")
+    @ApiOperation("Returns the current state and a memory-enriched thread snapshot if the requested run is still active.")
+    @MirthOperation(name = "getThreadMonitoringSnapshot", display = "Get Thread Monitoring Run Snapshot",
+            permission = PERMISSION_VIEW, type = ExecuteType.ASYNC, auditable = false)
+    public MonitoringSnapshot getRunSnapshot(@PathParam("runId") String runId) throws ClientException;
+
     @POST
     @Path("/monitoring/{runId}/activate")
     @ApiOperation("Starts monitoring if the supplied run is still current.")

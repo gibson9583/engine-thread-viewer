@@ -16,4 +16,5 @@ public final class MonitoringState implements Serializable {
 
     public String getRunId() { return runId; }
     public boolean isActive() { return active; }
+    public boolean isActiveRun(String expectedRun) { return active && runId.equals(expectedRun); }
 }

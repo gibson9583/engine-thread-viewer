@@ -8,7 +8,7 @@
  *
  *   GET  /monitoring  — active flag and the ID to use for the next control
  *   POST /monitoring/{runId}/activate or /deactivate — change that run
- *   GET  /threads     — ThreadSnapshot (all JVM threads)
+ *   GET  /monitoring/{runId}/threads — current state and the requested run's snapshot
  *
  * ThreadSnapshot fields: timestamp, totalThreadCount, daemonThreadCount,
  * peakThreadCount, deadlockDetected, threads (List<ThreadInfo>),
@@ -173,7 +173,7 @@ function resetSession() {
 
 async function fetchSnapshot() {
     clearPoll();
-    if (!store.monitoring || store.fetching) return;
+    if (!store.monitoring || !store.runId || store.fetching) return;
     // Only touch the engine while a session exists and the dashboard is on
     // screen. The monitoring flag survives (so returning to the dashboard
     // resumes seamlessly), but a poll without this gate would keep firing
@@ -189,10 +189,23 @@ async function fetchSnapshot() {
     }
     store.fetching = true;
     const generation = store.generation;
+    const runId = store.runId;
     try {
-        const text = await api.get(EXT + '/threads', null, { raw: true });
+        const text = await api.get(EXT + '/monitoring/' + encodeURIComponent(runId) + '/threads', null, { raw: true });
         if (generation !== store.generation) return;
-        const snapshot = normalizeSnapshot(api.parseBody(preserveAllocationCounters(text)));
+        const capture = api.parseBody(preserveAllocationCounters(text));
+        const state = monitoringState(capture?.state);
+        if (state.runId !== runId || !state.active) {
+            store.monitoring = false;
+            store.runId = null;
+            store.controlStatus = state.active ? 'superseded' : 'ended';
+            store.error = null;
+            store.notInstalledStatus = null;
+            invalidateSampleRequests();
+            emit();
+            return;
+        }
+        const snapshot = normalizeSnapshot(capture.snapshot);
         if (!snapshot) throw new Error('The server returned an empty thread snapshot.');
         addAllocationRates(snapshot, store.allocationBaseline);
         const history = store.heapHistoryGeneration === generation ? store.heapHistory : [];
@@ -780,7 +793,7 @@ function ThreadViewerTab() {
             startUnconfirmed: 'The engine has not confirmed the start. Start again or stop this run.',
             stopUnconfirmed: 'Local polling stopped. The engine has not confirmed the stop.',
             superseded: 'Local polling stopped. A newer monitoring run is active on the engine.',
-            ended: 'This monitoring run ended before capture started.'
+            ended: 'This monitoring run has ended.'
         }[store.controlStatus];
     } else if (monitoring) {
         status = snapshot
@@ -810,7 +823,11 @@ function ThreadViewerTab() {
             <div className="taskbar thread-viewer-toolbar">
                 <button type="button" className={'btn btn-sm ' + (monitoring ? '' : 'btn-primary')}
                     disabled={starting}
-                    onClick={monitoring ? stopMonitoring : startMonitoring}>
+                    onClick={() => {
+                        if (store.generation !== controlGeneration) return;
+                        if (monitoring) stopMonitoring();
+                        else startMonitoring();
+                    }}>
                     {monitoring ? 'Stop Monitoring' : 'Start Monitoring'}
                 </button>
                 <button type="button" className="btn btn-sm" disabled={!monitoring}

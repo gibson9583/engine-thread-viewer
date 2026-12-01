@@ -112,8 +112,12 @@ status table with the same features as the Swing panel:
 
 The monitoring session survives tab switches and dashboard selection changes, and the tab
 resyncs with the engine's monitoring state on load (`GET /extensions/threadviewer/monitoring`).
-Both administrators bind Stop and Retry stop to the run they started or joined. If a Start
-reply is lost, the viewer checks the engine and resumes capture when it confirms the run.
+Both administrators capture through `GET /extensions/threadviewer/monitoring/{runId}/threads`.
+If another session ends or replaces the run, polling stops and the last capture stays available.
+Click **Start Monitoring** to start or join the current run with a fresh history. The original
+`GET /extensions/threadviewer/threads` keeps the snapshot format used by released clients.
+Stop and Retry stop target the run the viewer started or joined. If a Start reply is lost,
+the viewer checks the engine and resumes capture when it confirms the run.
 Without the Web Support plugin (or when only the Swing client is used) the `webadmin/`
 folder is simply ignored and the Swing tab works as before.
 
@@ -152,9 +156,9 @@ write; replacing an existing file requires confirmation and an atomic filesystem
 
 **JVM heap** shows used, committed, and maximum Java heap memory for the engine. The history
 shows changes across recent captures, including drops after garbage collection.
-While monitoring, both administrators start the next capture 5 seconds after the previous capture
-finishes. **Refresh Now** adds a capture between scheduled captures. The heap history keeps the
-last 5 minutes, up to 60 samples. These values are fixed. Each capture briefly pauses the engine's
+Both administrators schedule the next automatic capture 5 seconds after the previous one
+finishes. **Refresh Now** requests a capture and restarts that delay when it finishes.
+The heap history keeps the last 5 minutes, up to 60 samples. Each capture briefly pauses the engine's
 JVM, and the pause is longer when the heap holds more objects.
 In Web Admin, the **JVM heap** row is collapsed by default and shows the current values. Click it
 to show or hide the heap chart. The chart stays open when you switch dashboard tabs. It closes

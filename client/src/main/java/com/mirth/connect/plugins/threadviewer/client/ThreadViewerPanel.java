@@ -61,6 +61,7 @@ import org.apache.logging.log4j.Logger;
 
 import com.mirth.connect.client.ui.UIConstants;
 import com.mirth.connect.plugins.threadviewer.client.ThreadPresentation.ChannelOption;
+import com.mirth.connect.plugins.threadviewer.shared.MonitoringSnapshot;
 import com.mirth.connect.plugins.threadviewer.shared.MonitoringState;
 import com.mirth.connect.plugins.threadviewer.shared.ThreadInfo;
 import com.mirth.connect.plugins.threadviewer.shared.ThreadSnapshot;
@@ -114,7 +115,7 @@ public class ThreadViewerPanel extends JPanel {
 
     // State
     private final AtomicBoolean monitoring = new AtomicBoolean(false);
-    private final AtomicLong refreshPendingGeneration = new AtomicLong(-1);
+    private boolean refreshPending;
     private final AtomicLong generation = new AtomicLong();
     // Start, Stop and retry reach the engine in click order, independently of slow captures.
     private final ExecutorService controls = new ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS,
@@ -326,7 +327,7 @@ public class ThreadViewerPanel extends JPanel {
             return;
         }
         long currentGeneration = generation.incrementAndGet();
-        refreshPendingGeneration.set(-1);
+        refreshPending = false;
         memoryHistory.reset();
         setLastMemoryCaptureVisible(false);
 
@@ -408,10 +409,16 @@ public class ThreadViewerPanel extends JPanel {
             SwingUtilities.invokeLater(this::deactivateMonitoring);
             return;
         }
-        if (!monitoring.compareAndSet(true, false)) {
+        if (!monitoring.get()) {
             if (retryStopBtn.isVisible()) stopOnEngine();
             return;
         }
+        stopLocalMonitoring();
+        stopOnEngine();
+    }
+
+    private void stopLocalMonitoring() {
+        monitoring.set(false);
         generation.incrementAndGet();
         stopPolling();
         memoryHistory.clearAllocationBaseline();
@@ -421,7 +428,6 @@ public class ThreadViewerPanel extends JPanel {
         refreshBtn.setEnabled(false);
         ScheduledExecutorService scheduler = schedulerRef.getAndSet(null);
         if (scheduler != null) scheduler.shutdownNow();
-        stopOnEngine();
     }
 
     private void stopOnEngine() {
@@ -468,9 +474,13 @@ public class ThreadViewerPanel extends JPanel {
         if (isCurrent(currentGeneration) && !sched.isShutdown()) {
             statusLabel.setText("Waiting for first capture...");
             refreshBtn.setEnabled(true);
-            pollFuture = sched.scheduleWithFixedDelay(
-                    () -> fetchSnapshot(currentGeneration), 0, POLL_INTERVAL_SECONDS, TimeUnit.SECONDS);
+            schedulePolls(sched, currentGeneration, 0);
         }
+    }
+
+    private void schedulePolls(ScheduledExecutorService sched, long currentGeneration, long initialDelay) {
+        pollFuture = sched.scheduleWithFixedDelay(
+                () -> fetchSnapshot(currentGeneration), initialDelay, POLL_INTERVAL_SECONDS, TimeUnit.SECONDS);
     }
 
     private void stopPolling() {
@@ -506,10 +516,21 @@ public class ThreadViewerPanel extends JPanel {
         MonitoringRun target = run;
         if (target == null || !isCurrent(currentGeneration)) return;
         try {
-            ThreadSnapshot snapshot = target.servlet().getThreadSnapshot();
-            if (snapshot == null) throw new IOException("The server returned an empty thread snapshot.");
+            MonitoringSnapshot capture = target.servlet().getRunSnapshot(target.id());
+            MonitoringState state = requireState(capture == null ? null : capture.getState());
+            boolean sameRun = state.isActiveRun(target.id());
+            if (sameRun && capture.getSnapshot() == null) {
+                throw new IOException("The server returned an empty thread snapshot.");
+            }
             SwingUtilities.invokeLater(() -> {
-                if (isCurrent(currentGeneration)) updateUI(snapshot);
+                if (!isCurrent(currentGeneration)) return;
+                if (sameRun) {
+                    updateUI(capture.getSnapshot());
+                } else {
+                    run = null;
+                    stopLocalMonitoring();
+                    showStopResult(state.isActive() ? StopResult.SUPERSEDED : StopResult.STOPPED);
+                }
             });
         } catch (Exception e) {
             logger.warn("Error fetching thread snapshot: {}", e.getMessage());
@@ -742,15 +763,21 @@ public class ThreadViewerPanel extends JPanel {
     private void onRefresh(ActionEvent e) {
         ScheduledExecutorService sched = schedulerRef.get();
         long currentGeneration = generation.get();
-        if (monitoring.get() && sched != null && !sched.isShutdown()
-                && refreshPendingGeneration.compareAndSet(-1, currentGeneration)) {
+        if (monitoring.get() && sched != null && !sched.isShutdown() && !refreshPending) {
+            refreshPending = true;
+            stopPolling();
             try {
                 sched.execute(() -> {
-                    try { fetchSnapshot(currentGeneration); }
-                    finally { refreshPendingGeneration.compareAndSet(currentGeneration, -1); }
+                    fetchSnapshot(currentGeneration);
+                    SwingUtilities.invokeLater(() -> {
+                        if (isCurrent(currentGeneration)) {
+                            refreshPending = false;
+                            schedulePolls(sched, currentGeneration, POLL_INTERVAL_SECONDS);
+                        }
+                    });
                 });
             } catch (java.util.concurrent.RejectedExecutionException ignored) {
-                refreshPendingGeneration.compareAndSet(currentGeneration, -1);
+                refreshPending = false;
             }
         }
     }

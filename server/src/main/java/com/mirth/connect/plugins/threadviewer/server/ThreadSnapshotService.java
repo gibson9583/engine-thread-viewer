@@ -21,6 +21,7 @@ import org.apache.logging.log4j.Logger;
 
 import com.mirth.connect.server.controllers.ChannelController;
 import com.mirth.connect.server.controllers.ControllerFactory;
+import com.mirth.connect.plugins.threadviewer.shared.MonitoringSnapshot;
 import com.mirth.connect.plugins.threadviewer.shared.MonitoringState;
 import com.mirth.connect.plugins.threadviewer.shared.ThreadChannelResolver;
 import com.mirth.connect.plugins.threadviewer.shared.ThreadInfo;
@@ -83,21 +84,32 @@ public class ThreadSnapshotService {
         return monitoring;
     }
 
-    /**
-     * Capture a full thread snapshot. Returns null if not active.
-     */
+    /** Released clients reject unknown XML fields. Leave the optional memory fields unset. */
     public ThreadSnapshot capture() {
-        if (!isActive()) {
-            return null;
-        }
+        return isActive() ? collectSnapshot(false) : null;
+    }
 
+    public MonitoringSnapshot captureRun(String runId) {
+        MonitoringState state = monitoring;
+        if (!state.isActiveRun(runId)) return new MonitoringSnapshot(state, null);
+
+        ThreadSnapshot snapshot = collectSnapshot(true);
+        // A Stop can complete during a slow thread dump. Retired run IDs are never reused.
+        state = monitoring;
+        return new MonitoringSnapshot(state, state.isActiveRun(runId) ? snapshot : null);
+    }
+
+    ThreadSnapshot collectSnapshot(boolean includeMemory) {
         ThreadMXBean bean = ManagementFactory.getThreadMXBean();
         java.lang.management.ThreadInfo[] jmxThreads =
                 bean.dumpAllThreads(true, true, MAX_STACK_DEPTH);
-        long[] threadIds = Arrays.stream(jmxThreads).mapToLong(java.lang.management.ThreadInfo::getThreadId).toArray();
-        long[] allocatedBytes = readThreadAllocatedBytes(bean, threadIds);
         ThreadSnapshot snap = new ThreadSnapshot();
-        captureMemorySample(snap);
+        long[] allocatedBytes = null;
+        if (includeMemory) {
+            long[] threadIds = Arrays.stream(jmxThreads).mapToLong(java.lang.management.ThreadInfo::getThreadId).toArray();
+            allocatedBytes = readThreadAllocatedBytes(bean, threadIds);
+            captureMemorySample(snap);
+        }
 
         // Deadlock detection
         long[] deadlockedIds = bean.findDeadlockedThreads();
@@ -183,7 +195,7 @@ public class ThreadSnapshotService {
         }
     }
 
-    private ChannelMetadataSnapshot buildChannelMetadata() {
+    ChannelMetadataSnapshot buildChannelMetadata() {
         try {
             ChannelController cc = ControllerFactory.getFactory().createChannelController();
             return ChannelMetadataSnapshot.load(() -> cc.getDeployedChannels(null), () -> cc.getChannels(null),

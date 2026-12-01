@@ -11,6 +11,8 @@ import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -31,6 +33,7 @@ import org.junit.jupiter.api.Test;
 
 import com.mirth.connect.plugins.threadviewer.client.ThreadMemoryHistory.HeapSample;
 import com.mirth.connect.client.core.ClientException;
+import com.mirth.connect.plugins.threadviewer.shared.MonitoringSnapshot;
 import com.mirth.connect.plugins.threadviewer.shared.MonitoringState;
 import com.mirth.connect.plugins.threadviewer.shared.ThreadSnapshot;
 import com.mirth.connect.plugins.threadviewer.shared.ThreadViewerServletInterface;
@@ -233,7 +236,7 @@ class ThreadViewerPanelTest {
         var panelRef = new AtomicReference<ThreadViewerPanel>();
         ThreadSnapshot next = memorySample(5_000L, 9_000_000L);
         var api = new TestServlet() {
-            @Override public ThreadSnapshot getThreadSnapshot() throws ClientException {
+            @Override ThreadSnapshot sample() throws ClientException {
                 if (reads.incrementAndGet() == 1) {
                     firstRead.countDown();
                     awaitReply(allowFailure);
@@ -421,7 +424,7 @@ class ThreadViewerPanelTest {
                 controls.add("deactivate");
                 return super.deactivateRun(runId);
             }
-            @Override public ThreadSnapshot getThreadSnapshot() { return snapshot(thread(42, "current", "Current")); }
+            @Override ThreadSnapshot sample() { return snapshot(thread(42, "current", "Current")); }
         };
         try {
             onEdt(() -> {
@@ -461,7 +464,7 @@ class ThreadViewerPanelTest {
                 deactivated.countDown();
                 return super.deactivateRun(runId);
             }
-            @Override public ThreadSnapshot getThreadSnapshot() throws ClientException {
+            @Override ThreadSnapshot sample() throws ClientException {
                 fetchStarted.countDown();
                 awaitReply(releaseFetch);
                 return snapshot(thread(99, "previous-session", "Previous session"));
@@ -503,7 +506,7 @@ class ThreadViewerPanelTest {
                 deactivated.countDown();
                 return super.deactivateRun(runId);
             }
-            @Override public ThreadSnapshot getThreadSnapshot() throws ClientException {
+            @Override ThreadSnapshot sample() throws ClientException {
                 if (requests.incrementAndGet() == 1) {
                     initialFetch.countDown();
                     awaitReply(releaseInitial);
@@ -539,6 +542,112 @@ class ThreadViewerPanelTest {
     }
 
     @Test
+    void manualRefreshSchedulesTheNextPollFromItsCompletion() throws Exception {
+        var manual = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var reads = new AtomicInteger();
+        var api = new TestServlet() {
+            @Override ThreadSnapshot sample() {
+                if (reads.incrementAndGet() == 2) {
+                    manual.countDown();
+                    awaitReply(release);
+                }
+                return memorySample(1_000, 100);
+            }
+        };
+        var panel = new AtomicReference<ThreadViewerPanel>();
+        var initial = new CountDownLatch(1);
+        var scheduler = new AtomicReference<ScheduledExecutorService>();
+        try {
+            onEdt(() -> {
+                var viewer = new ThreadViewerPanel(() -> api);
+                panel.set(viewer);
+                field(viewer, "statusLabel", JLabel.class).addPropertyChangeListener("text", event -> {
+                    if (event.getNewValue().toString().startsWith("Threads:")) initial.countDown();
+                });
+                viewer.activateMonitoring();
+            });
+            assertTrue(initial.await(3, TimeUnit.SECONDS));
+            onEdt(() -> {
+                var viewer = panel.get();
+                var original = field(viewer, "pollFuture", ScheduledFuture.class);
+                scheduler.set((ScheduledExecutorService) field(viewer, "schedulerRef", AtomicReference.class).get());
+                field(viewer, "refreshBtn", JButton.class).doClick(0);
+                assertTrue(original.isCancelled());
+            });
+            assertTrue(manual.await(3, TimeUnit.SECONDS));
+            onEdt(() -> assertNull(field(panel.get(), "pollFuture", ScheduledFuture.class)));
+            release.countDown();
+            scheduler.get().submit(() -> {}).get(3, TimeUnit.SECONDS);
+            onEdt(() -> {
+                var next = field(panel.get(), "pollFuture", ScheduledFuture.class);
+                long delay = next.getDelay(TimeUnit.MILLISECONDS);
+                assertTrue(delay > 3_500 && delay <= 5_000, "Remaining delay in ms: " + delay);
+            });
+            assertEquals(2, reads.get());
+        } finally {
+            release.countDown();
+            if (panel.get() != null) onEdt(panel.get()::deactivateMonitoring);
+        }
+    }
+
+    @Test
+    void peerStopAndReplacementRetainTheLastCaptureUntilExplicitStart() throws Exception {
+        for (boolean replacement : List.of(false, true)) {
+            var panel = new AtomicReference<ThreadViewerPanel>();
+            var messages = new LinkedBlockingQueue<String>();
+            var reads = new AtomicInteger();
+            var servlet = new TestServlet() {
+                @Override ThreadSnapshot sample() {
+                    int n = reads.incrementAndGet();
+                    return memorySample(1_000L * n, 2_000_000L * n);
+                }
+            };
+            try {
+                onEdt(() -> {
+                    var viewer = new ThreadViewerPanel(() -> servlet);
+                    panel.set(viewer);
+                    field(viewer, "statusLabel", JLabel.class).addPropertyChangeListener("text", event -> {
+                        String status = event.getNewValue().toString();
+                        if (status.startsWith("Threads:") || status.contains("stopped.")) messages.add(status);
+                    });
+                    viewer.activateMonitoring();
+                });
+                assertTrue(messages.poll(3, TimeUnit.SECONDS).startsWith("Threads:"));
+                var last = new AtomicReference<ThreadSnapshot>();
+                onEdt(() -> {
+                    last.set((ThreadSnapshot) field(panel.get(), "lastSnapshot", AtomicReference.class).get());
+                    var next = servlet.deactivateRun("0");
+                    if (replacement) servlet.activateRun(next.getRunId());
+                    field(panel.get(), "refreshBtn", JButton.class).doClick(0);
+                });
+                String retired = messages.poll(3, TimeUnit.SECONDS);
+                assertNotNull(retired);
+                assertTrue(retired.contains(replacement ? "newer monitoring run" : "Monitoring stopped."));
+                onEdt(() -> {
+                    var viewer = panel.get();
+                    assertNull(field(viewer, "pollFuture", ScheduledFuture.class));
+                    assertFalse(field(viewer, "refreshBtn", JButton.class).isEnabled());
+                    assertSame(last.get(), field(viewer, "lastSnapshot", AtomicReference.class).get());
+                    assertTrue(field(viewer, "exportBtn", JButton.class).isEnabled());
+                    assertEquals(replacement, servlet.isActive());
+                    assertEquals(1, reads.get());
+                    field(viewer, "toggleBtn", JButton.class).doClick(0);
+                });
+                assertTrue(messages.poll(3, TimeUnit.SECONDS).startsWith("Threads:"));
+                onEdt(() -> {
+                    var viewer = panel.get();
+                    assertEquals(1, field(viewer, "memoryHistory", ThreadMemoryHistory.class).heapSamples().size());
+                    field(viewer, "table", JTable.class).setRowSelectionInterval(0, 0);
+                    assertMemoryDisplay(viewer, "—", true);
+                });
+            } finally {
+                if (panel.get() != null) onEdt(panel.get()::deactivateMonitoring);
+            }
+        }
+    }
+
+    @Test
     void anUnconfirmedStopCanBeRetriedWhileTheLastCaptureRemainsAvailable() throws Exception {
         var panel = new AtomicReference<ThreadViewerPanel>();
         var captured = new CountDownLatch(1);
@@ -550,7 +659,7 @@ class ThreadViewerPanelTest {
                 if (attempts.incrementAndGet() == 1) throw new ClientException("Connection lost");
                 return super.deactivateRun(runId);
             }
-            @Override public ThreadSnapshot getThreadSnapshot() { return snapshot(thread(1, "channel", "Channel")); }
+            @Override ThreadSnapshot sample() { return snapshot(thread(1, "channel", "Channel")); }
         };
         try {
             onEdt(() -> {
@@ -604,7 +713,7 @@ class ThreadViewerPanelTest {
                     stopped.countDown();
                     return state;
                 }
-                @Override public ThreadSnapshot getThreadSnapshot() {
+                @Override ThreadSnapshot sample() {
                     captured.countDown();
                     return snapshot(thread(1, "channel", "Channel"));
                 }
@@ -652,7 +761,7 @@ class ThreadViewerPanelTest {
                 offline = false;
                 return super.deactivateRun(id);
             }
-            @Override public ThreadSnapshot getThreadSnapshot() { throw new AssertionError("Unexpected capture"); }
+            @Override ThreadSnapshot sample() { throw new AssertionError("Unexpected capture"); }
         };
         onEdt(() -> {
             panel.set(new ThreadViewerPanel(() -> servlet));
@@ -698,6 +807,12 @@ class ThreadViewerPanelTest {
             }
             return getMonitoringState();
         }
+        abstract ThreadSnapshot sample() throws ClientException;
+        @Override public MonitoringSnapshot getRunSnapshot(String id) throws ClientException {
+            MonitoringState state = getMonitoringState();
+            return new MonitoringSnapshot(state, state.isActiveRun(id) ? sample() : null);
+        }
+        @Override public ThreadSnapshot getThreadSnapshot() { throw new AssertionError("Unscoped capture"); }
         @Override public boolean activate() { throw new AssertionError("Unscoped activation"); }
         @Override public void deactivate() { throw new AssertionError("Unscoped stop"); }
         @Override public boolean isActive() { return active; }
